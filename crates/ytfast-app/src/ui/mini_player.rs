@@ -77,7 +77,8 @@ pub fn draw(
                     draw_visualizer(ui, vis, vis_mode, Vec2::new(48.0, 18.0), actions);
                 }
                 let title = track.map(|t| t.title.as_str()).unwrap_or("Ready");
-                let text_w = (ui.available_width() - 122.0).max(56.0);
+                let right_btns_w = 22.0 * 5.0 + 2.0 * 4.0 + 8.0;
+                let text_w = (ui.available_width() - right_btns_w).max(48.0);
                 ui.add_sized(
                     [text_w, 18.0],
                     egui::Label::new(
@@ -217,10 +218,13 @@ pub fn draw(
                         None => "Ready · Ctrl+M for main window".to_owned(),
                     };
                     let shown = marquee_slice(&raw_title, 26, ctx.input(|i| i.time));
-                    ui.label(
-                        RichText::new(shown)
-                            .font(FontId::monospace(11.0))
-                            .color(theme::led::PHOSPHOR),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(shown)
+                                .font(FontId::monospace(11.0))
+                                .color(theme::led::PHOSPHOR),
+                        )
+                        .truncate(),
                     );
 
                     let phase_str = match snapshot.phase {
@@ -229,10 +233,13 @@ pub fn draw(
                         PlaybackPhase::Loading => "BUFFERING".to_owned(),
                         PlaybackPhase::Stopped => "STOPPED".to_owned(),
                     };
-                    ui.label(
-                        RichText::new(phase_str)
-                            .font(FontId::monospace(9.5))
-                            .color(theme::led::DIM),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(phase_str)
+                                .font(FontId::monospace(9.5))
+                                .color(theme::led::DIM),
+                        )
+                        .truncate(),
                     );
 
                     ui.horizontal(|ui| {
@@ -474,16 +481,16 @@ fn mini_queue_row(ui: &mut Ui, idx: usize, title: &str, duration: &str) -> egui:
             theme::led::DIM,
         );
 
-        let clip = Rect::from_min_max(
-            Pos2::new(rect.left() + 4.0, rect.top()),
-            Pos2::new((rect.right() - dur_w).max(rect.left() + 16.0), rect.bottom()),
-        );
-        painter.with_clip_rect(clip).text(
-            Pos2::new(rect.left() + 4.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            format!("{:02}. {title}", idx + 1),
+        let text_left = rect.left() + 4.0;
+        let max_w = (rect.right() - dur_w - text_left).max(16.0);
+        theme::paint_truncated_text(
+            painter,
+            Pos2::new(text_left, rect.center().y),
+            Align::Center,
+            &format!("{:02}. {title}", idx + 1),
             font,
             fg,
+            max_w,
         );
     }
 

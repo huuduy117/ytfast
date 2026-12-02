@@ -2,16 +2,21 @@ use egui::{
     Align, Align2, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Margin, Pos2, Rect, RichText,
     Sense, Stroke, StrokeKind, Ui, Vec2,
 };
-use ytfast_core::{CustomEqPreset, EQ_BANDS_HZ, EQ_RANGE_DB, EqPreset, EqSettings};
+use ytfast_core::{CustomEqPreset, EQ_RANGE_DB, EqPreset, EqSettings};
 
 use crate::ui::UiAction;
 use crate::ui::theme::{self, Icon};
+
+const EQ_BAND_LABELS: [&str; 10] = [
+    "60", "170", "310", "600", "1k", "3k", "6k", "12k", "14k", "16k",
+];
 
 pub fn draw(
     ui: &mut Ui,
     eq: EqSettings,
     custom_presets: &[CustomEqPreset],
     new_preset_name: &mut String,
+    compact_height: bool,
     actions: &mut Vec<UiAction>,
 ) {
     let mut next = eq;
@@ -20,6 +25,7 @@ pub fn draw(
     ui.spacing_mut().item_spacing.y = theme::SPACE_SM;
 
     // --- Row 1: Header, Bypass/Mono toggles, Stereo Balance ---
+    let wrap_header = ui.available_width() < theme::EQ_HEADER_WRAP_WIDTH;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = theme::SPACE_SM;
 
@@ -53,95 +59,106 @@ pub fn draw(
             changed = true;
         }
 
-        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = theme::SPACE_SM;
-
-            // Quiet mono readout that resets balance to center on click when offset.
-            let bal_text = format_balance(next.balance);
-            let bal_offset = next.balance.abs() > 0.02;
-            let bal_lbl = ui.add(
-                egui::Label::new(
-                    RichText::new(bal_text)
-                        .font(FontId::monospace(theme::TYPE_MONO))
-                        .color(if bal_offset {
-                            theme::TEXT_PRIMARY
-                        } else {
-                            theme::TEXT_MUTED
-                        }),
-                )
-                .sense(Sense::click()),
-            );
-            if bal_offset {
-                let bal_lbl = bal_lbl
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text("Click to center stereo balance");
-                if bal_lbl.clicked() {
-                    next.balance = 0.0;
+        if !wrap_header {
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = theme::SPACE_SM;
+                draw_balance_readout(ui, &mut next.balance, &mut changed);
+                if balance_slider(ui, ui.id().with("eq_balance"), &mut next.balance, 88.0) {
                     changed = true;
                 }
-            }
+                ui.label(
+                    RichText::new("Balance")
+                        .size(theme::TYPE_SMALL)
+                        .color(theme::TEXT_MUTED),
+                );
+            });
+        }
+    });
 
-            if balance_slider(ui, ui.id().with("eq_balance"), &mut next.balance, 88.0) {
-                changed = true;
-            }
-
+    if wrap_header {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = theme::SPACE_SM;
             ui.label(
                 RichText::new("Balance")
                     .size(theme::TYPE_SMALL)
                     .color(theme::TEXT_MUTED),
             );
+            if balance_slider(ui, ui.id().with("eq_balance"), &mut next.balance, 88.0) {
+                changed = true;
+            }
+            draw_balance_readout(ui, &mut next.balance, &mut changed);
         });
-    });
+    }
 
-    // --- Row 2: Built-in & Custom Presets + Inline Save ---
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+    // --- Row 2: Built-in & Custom Presets + Inline Save (height-bounded) ---
+    egui::ScrollArea::vertical()
+        .id_salt("eq_presets_scroll")
+        .max_height(theme::EQ_PRESETS_MAX_HEIGHT)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
 
-        for preset in EqPreset::ALL {
-            let active = matches_builtin_preset(&next, preset);
-            if theme::chip_button(ui, preset.name(), active).clicked() {
-                actions.push(UiAction::ApplyEqPreset(preset));
-            }
-        }
+                for preset in EqPreset::ALL {
+                    let active = matches_builtin_preset(&next, preset);
+                    if theme::chip_button(ui, preset.name(), active).clicked() {
+                        actions.push(UiAction::ApplyEqPreset(preset));
+                    }
+                }
 
-        for (idx, preset) in custom_presets.iter().enumerate() {
-            let active = matches_eq_gains(&next, preset.eq.preamp_db, &preset.eq.bands_db)
-                && next.enabled == preset.eq.enabled;
-            let (apply_clicked, del_clicked) = custom_preset_pill(ui, idx, &preset.name, active);
-            if del_clicked {
-                actions.push(UiAction::DeleteCustomEqPreset(idx));
-            } else if apply_clicked {
-                actions.push(UiAction::ApplyCustomEqPreset(idx));
-            }
-        }
+                for (idx, preset) in custom_presets.iter().enumerate() {
+                    let active = matches_eq_gains(&next, preset.eq.preamp_db, &preset.eq.bands_db)
+                        && next.enabled == preset.eq.enabled;
+                    let (apply_clicked, del_clicked) =
+                        custom_preset_pill(ui, idx, &preset.name, active);
+                    if del_clicked {
+                        actions.push(UiAction::DeleteCustomEqPreset(idx));
+                    } else if apply_clicked {
+                        actions.push(UiAction::ApplyCustomEqPreset(idx));
+                    }
+                }
 
-        ui.add_space(theme::SPACE_XS);
-        let resp = ui.add_sized(
-            [128.0, 24.0],
-            egui::TextEdit::singleline(new_preset_name)
-                .hint_text("Preset name")
-                .vertical_align(Align::Center)
-                .margin(Margin::symmetric(8, 2)),
-        );
-        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-        let save_clicked = theme::secondary_button(ui, "Save").clicked();
-        if (save_clicked || enter) && !new_preset_name.trim().is_empty() {
-            actions.push(UiAction::SaveCustomEqPreset(
-                new_preset_name.trim().to_owned(),
-            ));
-            new_preset_name.clear();
-        }
-    });
+                ui.add_space(theme::SPACE_XS);
+                let resp = ui.add_sized(
+                    [128.0, 24.0],
+                    egui::TextEdit::singleline(new_preset_name)
+                        .hint_text("Preset name")
+                        .vertical_align(Align::Center)
+                        .margin(Margin::symmetric(8, 2)),
+                );
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                let save_clicked = theme::secondary_button(ui, "Save").clicked();
+                if (save_clicked || enter) && !new_preset_name.trim().is_empty() {
+                    actions.push(UiAction::SaveCustomEqPreset(
+                        new_preset_name.trim().to_owned(),
+                    ));
+                    new_preset_name.clear();
+                }
+            });
+        });
 
     // --- Row 3: Recessed 10-Band Fader Deck ---
     theme::recessed_frame()
         .inner_margin(Margin::symmetric(theme::SPACE_MD as i8, theme::SPACE_SM as i8))
         .show(ui, |ui| {
-            let fader_h = 92.0;
-            let col_w = ((ui.available_width() - 36.0 - 16.0) / 11.0).clamp(32.0, 64.0);
+            let fader_h = if compact_height {
+                theme::EQ_FADER_HEIGHT_COMPACT
+            } else {
+                theme::EQ_FADER_HEIGHT
+            };
+            let avail_w = ui.available_width();
+            let fixed_overhead =
+                theme::EQ_SCALE_WIDTH + theme::SPACE_SM + theme::EQ_DIVIDER_WIDTH;
+            let col_w = ((avail_w - fixed_overhead) / 11.0)
+                .clamp(theme::EQ_COL_MIN_WIDTH, theme::EQ_COL_MAX_WIDTH);
+            let deck_w = fixed_overhead + col_w * 11.0;
 
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
+
+                if avail_w > deck_w + 1.0 {
+                    ui.add_space((avail_w - deck_w) * 0.5);
+                }
 
                 // dB scale column (+12 / 0 / -12) aligned with the fader travel.
                 draw_db_scale(ui, fader_h);
@@ -163,8 +180,10 @@ pub fn draw(
                 }
 
                 // Subtle vertical hairline separating Preamp from the 10 bands
-                let (div_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(12.0, fader_h + 32.0), Sense::hover());
+                let (div_rect, _) = ui.allocate_exact_size(
+                    Vec2::new(theme::EQ_DIVIDER_WIDTH, fader_h + 32.0),
+                    Sense::hover(),
+                );
                 let div_x = div_rect.center().x;
                 ui.painter().line_segment(
                     [
@@ -175,12 +194,11 @@ pub fn draw(
                 );
 
                 // 10 frequency bands
-                for (i, &hz) in EQ_BANDS_HZ.iter().enumerate() {
-                    let freq = format_freq_hz(hz);
+                for (i, &freq) in EQ_BAND_LABELS.iter().enumerate() {
                     if fader_column(
                         ui,
                         ui.id().with(("eq_band", i)),
-                        &freq,
+                        freq,
                         &mut next.bands_db[i],
                         next.enabled,
                         col_w,
@@ -278,12 +296,11 @@ pub fn draw_mini(ui: &mut Ui, eq: EqSettings, actions: &mut Vec<UiAction>) {
             Stroke::new(1.0_f32, theme::led::BORDER),
         );
 
-        for (i, &hz) in EQ_BANDS_HZ.iter().enumerate() {
-            let lbl = format_freq_hz(hz);
+        for (i, &lbl) in EQ_BAND_LABELS.iter().enumerate() {
             if fader_column(
                 ui,
                 ui.id().with(("mini_eq_band", i)),
-                &lbl,
+                lbl,
                 &mut next.bands_db[i],
                 next.enabled,
                 col_w,
@@ -372,9 +389,36 @@ fn fader_column(
     changed
 }
 
+fn draw_balance_readout(ui: &mut Ui, balance: &mut f32, changed: &mut bool) {
+    let bal_text = format_balance(*balance);
+    let bal_offset = balance.abs() > 0.02;
+    let bal_lbl = ui.add(
+        egui::Label::new(
+            RichText::new(bal_text)
+                .font(FontId::monospace(theme::TYPE_MONO))
+                .color(if bal_offset {
+                    theme::TEXT_PRIMARY
+                } else {
+                    theme::TEXT_MUTED
+                }),
+        )
+        .sense(Sense::click()),
+    );
+    if bal_offset {
+        let bal_lbl = bal_lbl
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Click to center stereo balance");
+        if bal_lbl.clicked() {
+            *balance = 0.0;
+            *changed = true;
+        }
+    }
+}
+
 fn draw_db_scale(ui: &mut Ui, fader_h: f32) {
     let total_h = fader_h + 34.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(28.0, total_h), Sense::hover());
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(theme::EQ_SCALE_WIDTH, total_h), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
@@ -571,14 +615,6 @@ fn mini_led_toggle(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
     }
 
     resp
-}
-
-fn format_freq_hz(hz: f32) -> String {
-    if hz >= 1000.0 {
-        format!("{}k", (hz / 1000.0) as u32)
-    } else {
-        format!("{}", hz as u32)
-    }
 }
 
 fn format_balance(balance: f32) -> String {

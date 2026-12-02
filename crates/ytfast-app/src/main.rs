@@ -18,8 +18,8 @@ fn main() -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("ytfast")
-            .with_inner_size([1140.0, 680.0])
-            .with_min_inner_size([320.0, 40.0]),
+            .with_inner_size(ui::theme::MAIN_DEFAULT_SIZE)
+            .with_min_inner_size(ui::theme::MAIN_MIN_SIZE),
         ..Default::default()
     };
 

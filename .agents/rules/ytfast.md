@@ -41,7 +41,7 @@ Native Rust desktop YouTube audio player & Winamp-style mini-deck built for mini
   - `app.rs` — `YtFastApp` state machine, action dispatcher, main window shell (top bar, player bar, queue, track list), visibility/repaint gating.
   - `backend.rs` — `Backend` tokio router bridging UI, SQLite (`stream_cache` seeding & async sync), `YouTubeService`, and `AudioEngine` with rapid-skip task cancellation (`AtomicU64` + `JoinHandle::abort`) and 2-track `PrefetchBatch` semaphore.
   - `platform/{mod,tray,hotkeys,media_keys}.rs` — Win32 tray minimize/restore (`SW_MINIMIZE` + COM `ITaskbarList`), `wake_ui`, tray menu, global hotkeys (`Ctrl+Alt+...`), SMTC media controls.
-  - `ui/{mod,theme,sidebar,eq_panel,mini_player}.rs` — Centralized `theme.rs` tokens/fonts/vector icons/audio widgets and UI views.
+  - `ui/{mod,theme,sidebar,eq_panel,mini_player}.rs` — Centralized `theme.rs` tokens/fonts/vector icons/audio widgets, `LayoutTier` responsive breakpoints, `MAIN_MIN_SIZE`, `paint_truncated_text`, and UI views.
 - `crates/ytfast-app/tests/windows_tray_e2e.rs` — Live Win32 E2E harness (tray hide/restore, mini-player toggle, clean quit, `GetProcessTimes`/`GetThreadTimes` hidden-CPU spin guard).
 - `scripts/package-windows.ps1` — Builds release binary and packages `dist/ytfast-v*-windows-x64-portable.zip` + `SHA256SUMS.txt`.
 - `docs/DEVELOPMENT_AND_OPTIMIZATION.{en,vi}.md` — Full engineering & optimization history.

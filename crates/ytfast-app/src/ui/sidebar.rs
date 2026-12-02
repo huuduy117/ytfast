@@ -168,7 +168,10 @@ fn playlist_row(
 
     let del_hovered = del_resp.as_ref().is_some_and(|r| r.hovered());
     let del_clicked = del_resp.as_ref().is_some_and(|r| r.clicked());
-    let row_resp = row_resp.on_hover_cursor(CursorIcon::PointingHand);
+    let mut row_resp = row_resp.on_hover_cursor(CursorIcon::PointingHand);
+    if !del_hovered {
+        row_resp = row_resp.on_hover_text(name);
+    }
     let row_clicked = row_resp.clicked() && !del_clicked;
 
     if ui.is_rect_visible(rect) {
@@ -246,16 +249,14 @@ fn playlist_row(
 
         let text_left = rect.left() + 34.0;
         let max_text_w = (rect.right() - right_reserved - text_left).max(12.0);
-        let clip = Rect::from_min_max(
-            Pos2::new(text_left, rect.top()),
-            Pos2::new(text_left + max_text_w, rect.bottom()),
-        );
-        painter.with_clip_rect(clip).text(
+        theme::paint_truncated_text(
+            painter,
             Pos2::new(text_left, rect.center().y),
-            Align2::LEFT_CENTER,
+            Align::Center,
             name,
             FontId::proportional(theme::TYPE_BODY),
             label_color,
+            max_text_w,
         );
     }
 
@@ -292,10 +293,17 @@ fn draw_footer(
             }
             YtDlpStatus::Missing => {
                 theme::status_dot(ui, theme::WARNING, 6.0);
-                ui.label(
-                    RichText::new("yt-dlp missing")
-                        .size(theme::TYPE_SMALL)
-                        .color(theme::TEXT_PRIMARY),
+                let label_w =
+                    (ui.available_width() - theme::SIDEBAR_FOOTER_BTN_WIDTH - theme::SPACE_SM)
+                        .max(40.0);
+                ui.add_sized(
+                    [label_w, 18.0],
+                    egui::Label::new(
+                        RichText::new("yt-dlp missing")
+                            .size(theme::TYPE_SMALL)
+                            .color(theme::TEXT_PRIMARY),
+                    )
+                    .truncate(),
                 );
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if theme::ghost_button(ui, "Install", false)
@@ -311,12 +319,19 @@ fn draw_footer(
             YtDlpStatus::Installed { version, managed } => {
                 let tag = if *managed { "managed" } else { "PATH" };
                 theme::status_dot(ui, theme::SUCCESS, 6.0);
-                ui.label(
-                    RichText::new(format!("yt-dlp {version}"))
-                        .font(FontId::monospace(10.5))
-                        .color(theme::TEXT_MUTED),
+                let label_w =
+                    (ui.available_width() - theme::SIDEBAR_FOOTER_BTN_WIDTH - theme::SPACE_SM)
+                        .max(40.0);
+                ui.add_sized(
+                    [label_w, 18.0],
+                    egui::Label::new(
+                        RichText::new(format!("yt-dlp {version}"))
+                            .font(FontId::monospace(10.5))
+                            .color(theme::TEXT_MUTED),
+                    )
+                    .truncate(),
                 )
-                .on_hover_text(format!("Source: {tag}"));
+                .on_hover_text(format!("yt-dlp {version} ({tag})"));
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if theme::ghost_button(ui, "Update", false)
                         .on_hover_text("Download latest official yt-dlp (SHA-256 verified)")

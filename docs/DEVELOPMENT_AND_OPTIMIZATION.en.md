@@ -175,7 +175,23 @@ Removed `ViewportCommand::Visible(false)` / `SW_HIDE` completely from the close-
 
 ---
 
-## 7. Before vs. After Summary
+## 7. Responsive Layout, Resize Optimization & Symmetric Player Bar
+
+1. **Centralized Breakpoints & Dynamic Minimum Window Size (`ui/theme.rs`, `main.rs`, `app.rs`)**:
+   - Defined `LayoutTier` breakpoints (`Compact < 860 px`, `Standard 860–1299 px` with queue auto-open at `>= 1040 px`, `Wide >= 1300 px`), `COMPACT_HEIGHT_THRESHOLD` (`580 px`), `MAIN_DEFAULT_SIZE` (`[1140.0, 680.0]`), and `MAIN_MIN_SIZE` (`[640.0, 480.0]`) in `ui/theme.rs`.
+   - `sync_window_chrome` updates `ViewportCommand::MinInnerSize` dynamically across Winamp mini-player transitions and preserves the user's `last_main_size` on restore.
+2. **Collapsible Drawers, Adaptive Track Rows & EQ Layout (`app.rs`, `ui/sidebar.rs`, `ui/eq_panel.rs`)**:
+   - Added `UiAction::ToggleSidebar` / `ToggleQueue` (`Icon::Sidebar`, `Icon::Queue`) with automatic collapse/mutual-exclusion in `Compact` tier, plus `CENTRAL_MAX_CONTENT_WIDTH` (`1120 px`) centering on ultrawide monitors.
+   - Track rows collapse secondary actions (`Next`, `Queue`, `+PL`, `Remove`) into an `Icon::More` popup menu below `TRACK_ROW_COMPACT_WIDTH` (`480 px`), and `eq_panel` wraps header balance controls below `460 px`, bounds presets inside a `64 px` `ScrollArea`, shortens faders below `580 px` window height, and centers the fader deck on wide screens.
+3. **Deterministic 3-Zone Bottom Player Bar (`app.rs`, `ui/theme.rs`)**:
+   - Split the bottom bar using `allocate_new_ui(UiBuilder::new().max_rect(...))` into equal `left_rect` and `right_rect` wings (`side_w = (total_w * 0.28).clamp(180.0, 300.0)` with compact fallback below `720 px`) and a mathematically dead-center `center_rect`.
+   - Clamped clipping strictly per zone, applied `.truncate()` + hover tooltips to Now Playing title/channel so title length never shifts the center transport/scrubber, and anchored Mute/EQ/Volume controls flush to the right edge.
+4. **Native Ellipsis Truncation & Zero-Clone Render Path (`ui/theme.rs`, `ui/sidebar.rs`, `ui/mini_player.rs`, `app.rs`)**:
+   - Added `theme::paint_truncated_text` (`LayoutJob::simple_singleline` + `TextWrapping::truncate_at_width`) across nav, playlist, queue, and mini-queue rows, and removed per-frame `Vec<Track>`, `queue.current()`, and EQ band-label `String` allocations.
+
+---
+
+## 8. Before vs. After Summary
 
 | Metric / State | Before Optimization | After Optimization |
 | --- | --- | --- |

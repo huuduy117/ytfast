@@ -50,6 +50,8 @@ pub enum UiAction {
     DeleteCustomEqPreset(usize),
     CycleVisualizerMode,
     ToggleEqPanel,
+    ToggleSidebar,
+    ToggleQueue,
     ToggleMiniMode,
     ToggleMiniEq,
     ToggleMiniPl,

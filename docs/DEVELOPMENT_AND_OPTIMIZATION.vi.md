@@ -175,7 +175,23 @@ Thay vì tiếp tục vá víu xung quanh `SW_HIDE`, loại bỏ hoàn toàn `Vi
 
 ---
 
-## 7. Tổng Kết Kết Quả Đo Đạc
+## 7. Tối Ưu Responsive Layout, Resize & Thanh Player Đối Xứng
+
+1. **Breakpoint Tập Trung & Kích Thước Cửa Sổ Tối Thiểu Động (`ui/theme.rs`, `main.rs`, `app.rs`)**:
+   - Định nghĩa `LayoutTier` (`Compact < 860 px`, `Standard 860–1299 px` tự mở queue ở `>= 1040 px`, `Wide >= 1300 px`), `COMPACT_HEIGHT_THRESHOLD` (`580 px`), `MAIN_DEFAULT_SIZE` (`[1140.0, 680.0]`) và `MAIN_MIN_SIZE` (`[640.0, 480.0]`) trong `ui/theme.rs`.
+   - `sync_window_chrome` cập nhật động `ViewportCommand::MinInnerSize` khi chuyển qua lại chế độ Winamp mini-player và khôi phục đúng `last_main_size` của người dùng.
+2. **Ngăn Đóng/Mở Linh Hoạt, Hàng Bài Hát Gọn & EQ Thích Ứng (`app.rs`, `ui/sidebar.rs`, `ui/eq_panel.rs`)**:
+   - Bổ sung `UiAction::ToggleSidebar` / `ToggleQueue` (`Icon::Sidebar`, `Icon::Queue`) tự ẩn ở tier `Compact` (chỉ mở tối đa 1 ngăn khi bật thủ công), đồng thời căn giữa danh sách bài hát tối đa `CENTRAL_MAX_CONTENT_WIDTH` (`1120 px`) trên màn hình rộng.
+   - Hàng bài hát gộp các nút phụ (`Next`, `Queue`, `+PL`, `Remove`) vào menu `Icon::More` khi bề rộng `< 480 px`; `eq_panel` tự xuống dòng thanh `Balance` dưới `460 px`, giới hạn vùng preset trong `ScrollArea` cao tối đa `64 px`, thu gọn fader khi cửa sổ thấp `< 580 px` và căn giữa cụm fader trên màn hình rộng.
+3. **Thanh Player Đáy 3 Vùng Đối Xứng Tuyệt Đối (`app.rs`, `ui/theme.rs`)**:
+   - Chia thanh đáy bằng `allocate_new_ui(UiBuilder::new().max_rect(...))` thành hai cánh `left_rect` và `right_rect` bằng nhau (`side_w = (total_w * 0.28).clamp(180.0, 300.0)` với fallback gọn dưới `720 px`) và vùng `center_rect` luôn nằm chính giữa cửa sổ.
+   - Cắt clip theo từng vùng, bật `.truncate()` + tooltip cho tên bài hát/kênh để độ dài tiêu đề không làm lệch cụm nút phát/scrubber ở giữa, và neo cụm EQ/Mute/Volume sát mép phải.
+4. **Cắt Chữ Ellipsis Chuẩn & Render Không Cấp Phát (`ui/theme.rs`, `ui/sidebar.rs`, `ui/mini_player.rs`, `app.rs`)**:
+   - Bổ sung `theme::paint_truncated_text` (`LayoutJob::simple_singleline` + `TextWrapping::truncate_at_width`) cho các hàng nav/playlist/queue/mini-queue và loại bỏ việc clone `Vec<Track>`, `queue.current()` và chuỗi nhãn tần số EQ mỗi frame.
+
+---
+
+## 8. Tổng Kết Kết Quả Đo Đạc
 
 | Trạng thái / Hạng mục | Trước tối ưu | Sau tối ưu |
 | --- | --- | --- |

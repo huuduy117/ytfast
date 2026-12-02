@@ -3,9 +3,10 @@
 use std::sync::Arc;
 
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily, FontId,
-    Frame, Id, Margin, Pos2, Rect, Response, Sense, Shadow, Shape, Stroke, StrokeKind, TextStyle,
-    Ui, Vec2, Visuals,
+    Align, Align2, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily,
+    FontId, Frame, Id, Margin, Pos2, Rect, Response, Sense, Shadow, Shape, Stroke, StrokeKind,
+    TextStyle, Ui, Vec2, Visuals,
+    text::{LayoutJob, TextWrapping},
 };
 use ytfast_core::model::format_time;
 
@@ -66,11 +67,71 @@ pub const SPACE_MD: f32 = 12.0;
 pub const SPACE_LG: f32 = 16.0;
 pub const SPACE_XL: f32 = 24.0;
 
+pub const MAIN_DEFAULT_SIZE: [f32; 2] = [1140.0, 680.0];
+pub const MAIN_MIN_SIZE: [f32; 2] = [640.0, 480.0];
+
+pub const BREAKPOINT_COMPACT: f32 = 860.0;
+pub const BREAKPOINT_QUEUE_AUTO: f32 = 1040.0;
+pub const BREAKPOINT_WIDE: f32 = 1300.0;
+pub const COMPACT_HEIGHT_THRESHOLD: f32 = 580.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutTier {
+    Compact,
+    Standard,
+    Wide,
+}
+
+impl LayoutTier {
+    pub fn from_width(width: f32) -> Self {
+        if width < BREAKPOINT_COMPACT {
+            Self::Compact
+        } else if width >= BREAKPOINT_WIDE {
+            Self::Wide
+        } else {
+            Self::Standard
+        }
+    }
+}
+
 pub const ROW_HEIGHT: f32 = 34.0;
 pub const SIDEBAR_DEFAULT_WIDTH: f32 = 248.0;
 pub const SIDEBAR_MIN_WIDTH: f32 = 216.0;
+pub const SIDEBAR_COMPACT_WIDTH: f32 = 212.0;
+pub const SIDEBAR_MAX_WIDTH: f32 = 320.0;
+pub const SIDEBAR_FOOTER_BTN_WIDTH: f32 = 68.0;
+
 pub const QUEUE_DEFAULT_WIDTH: f32 = 276.0;
-pub const QUEUE_MIN_WIDTH: f32 = 224.0;
+pub const QUEUE_MIN_WIDTH: f32 = 244.0;
+pub const QUEUE_MAX_WIDTH: f32 = 360.0;
+
+pub const TOPBAR_ICON_SIZE: f32 = 30.0;
+pub const TOPBAR_SEARCH_BTN_WIDTH: f32 = 72.0;
+pub const SEARCH_INPUT_MIN_WIDTH: f32 = 140.0;
+
+pub const CENTRAL_MAX_CONTENT_WIDTH: f32 = 1120.0;
+pub const TRACK_ROW_COMPACT_WIDTH: f32 = 480.0;
+pub const TRACK_DURATION_WIDTH: f32 = 46.0;
+
+pub const PLAYER_BAR_HEIGHT: f32 = 56.0;
+pub const PLAYER_COMPACT_WIDTH: f32 = 720.0;
+pub const PLAYER_SIDE_MIN_WIDTH: f32 = 180.0;
+pub const PLAYER_SIDE_MAX_WIDTH: f32 = 300.0;
+pub const PLAYER_CENTER_MIN_WIDTH: f32 = 220.0;
+pub const PLAYER_CENTER_MAX_WIDTH: f32 = 620.0;
+pub const PLAYER_ICON_SIZE: f32 = 28.0;
+pub const PLAYER_TIMECODE_WIDTH: f32 = 46.0;
+pub const PLAYER_VOLUME_WIDTH: f32 = 96.0;
+pub const PLAYER_VOLUME_WIDTH_COMPACT: f32 = 68.0;
+
+pub const EQ_HEADER_WRAP_WIDTH: f32 = 460.0;
+pub const EQ_PRESETS_MAX_HEIGHT: f32 = 64.0;
+pub const EQ_FADER_HEIGHT: f32 = 92.0;
+pub const EQ_FADER_HEIGHT_COMPACT: f32 = 68.0;
+pub const EQ_SCALE_WIDTH: f32 = 28.0;
+pub const EQ_DIVIDER_WIDTH: f32 = 12.0;
+pub const EQ_COL_MIN_WIDTH: f32 = 32.0;
+pub const EQ_COL_MAX_WIDTH: f32 = 64.0;
 
 pub const RADIUS_SM: u8 = 4;
 pub const RADIUS_MD: u8 = 8;
@@ -335,6 +396,27 @@ pub fn status_dot(ui: &mut Ui, color: Color32, diameter: f32) {
         .circle_filled(rect.center(), diameter * 0.5, color);
 }
 
+/// Paints single-line text truncated cleanly with a trailing ellipsis (`…`) at `max_width`.
+pub fn paint_truncated_text(
+    painter: &egui::Painter,
+    pos: Pos2,
+    align_y: Align,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) {
+    let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = TextWrapping::truncate_at_width(max_width.max(1.0));
+    let galley = painter.layout_job(job);
+    let y = match align_y {
+        Align::Min => pos.y,
+        Align::Center => pos.y - galley.size().y * 0.5,
+        Align::Max => pos.y - galley.size().y,
+    };
+    painter.galley(Pos2::new(pos.x, y), galley, color);
+}
+
 // ---------------------------------------------------------------------------
 // Button Variants
 // ---------------------------------------------------------------------------
@@ -513,6 +595,8 @@ pub enum Icon {
     MiniMode,
     Expand,
     Collapse,
+    Sidebar,
+    More,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -846,6 +930,22 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             let d = w.min(h) * 0.34;
             painter.line_segment([Pos2::new(c.x - d, c.y), Pos2::new(c.x + d, c.y)], stroke);
         }
+        Icon::Sidebar => {
+            let outer = Rect::from_center_size(c, Vec2::new(w * 0.84, h * 0.72));
+            painter.rect_stroke(outer, 2.0, stroke, StrokeKind::Inside);
+            let div_x = outer.left() + outer.width() * 0.34;
+            painter.line_segment(
+                [Pos2::new(div_x, outer.top()), Pos2::new(div_x, outer.bottom())],
+                stroke,
+            );
+        }
+        Icon::More => {
+            let r = (w.min(h) * 0.11).max(1.4);
+            let dx = w * 0.28;
+            for offset in [-dx, 0.0, dx] {
+                painter.circle_filled(Pos2::new(c.x + offset, c.y), r, color);
+            }
+        }
     }
 }
 
@@ -928,16 +1028,14 @@ pub fn nav_row(
 
         let text_left = rect.left() + 34.0;
         let max_text_w = (rect.right() - count_width - text_left).max(12.0);
-        let clip = Rect::from_min_max(
-            Pos2::new(text_left, rect.top()),
-            Pos2::new(text_left + max_text_w, rect.bottom()),
-        );
-        painter.with_clip_rect(clip).text(
+        paint_truncated_text(
+            painter,
             Pos2::new(text_left, rect.center().y),
-            Align2::LEFT_CENTER,
+            Align::Center,
             label,
             FontId::proportional(TYPE_BODY),
             label_color,
+            max_text_w,
         );
     }
 

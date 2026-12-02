@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use egui::{
-    Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Key, Margin, Modifiers, Pos2, Rect,
-    RichText, ScrollArea, Sense, Stroke, Ui, Vec2,
+    Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Key, Margin, Modifiers,
+    PopupCloseBehavior, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Ui, Vec2,
 };
 use ytfast_audio::{AudioCommand, AudioEvent};
 use ytfast_core::{
@@ -17,8 +17,6 @@ use crate::platform::{
 };
 use crate::ui::theme::{self, Icon, IconBtnStyle};
 use crate::ui::{self, ActiveView, UiAction};
-
-const MAIN_WINDOW_SIZE: [f32; 2] = [1140.0, 680.0];
 
 pub struct YtFastApp {
     backend: Backend,
@@ -42,6 +40,11 @@ pub struct YtFastApp {
     expired_retry_video_id: Option<String>,
     autoplay_seeded_for: Option<String>,
     show_eq: bool,
+    show_sidebar: bool,
+    show_queue: bool,
+    last_tier: theme::LayoutTier,
+    last_queue_auto_open: bool,
+    last_main_size: [f32; 2],
     mini_mode: bool,
     mini_show_eq: bool,
     mini_show_pl: bool,
@@ -92,6 +95,11 @@ impl YtFastApp {
             expired_retry_video_id: None,
             autoplay_seeded_for: None,
             show_eq: false,
+            show_sidebar: true,
+            show_queue: true,
+            last_tier: theme::LayoutTier::Standard,
+            last_queue_auto_open: true,
+            last_main_size: theme::MAIN_DEFAULT_SIZE,
             mini_mode: false,
             mini_show_eq: false,
             mini_show_pl: false,
@@ -164,7 +172,7 @@ impl YtFastApp {
             match event {
                 BackendEvent::SearchResults { query, tracks } => {
                     self.loading_search = false;
-                    self.search_title = format!("Search: \"{query}\" ({} tracks)", tracks.len());
+                    self.search_title = format!("Search: \"{query}\"");
                     self.search_tracks = tracks;
                     self.imported_playlist = None;
                     self.active_view = ActiveView::Search;
@@ -176,7 +184,7 @@ impl YtFastApp {
                     tracks,
                 } => {
                     self.loading_search = false;
-                    self.search_title = format!("Playlist: {title} ({} tracks)", tracks.len());
+                    self.search_title = format!("Playlist: {title}");
                     self.imported_playlist = Some((title, source_url));
                     self.active_view = ActiveView::Search;
                     if let Some(first) = self.queue.replace_with_list(tracks.clone(), 0) {
@@ -562,6 +570,18 @@ impl YtFastApp {
                     self.persist_settings();
                 }
                 UiAction::ToggleEqPanel => self.show_eq = !self.show_eq,
+                UiAction::ToggleSidebar => {
+                    self.show_sidebar = !self.show_sidebar;
+                    if self.show_sidebar && self.last_tier == theme::LayoutTier::Compact {
+                        self.show_queue = false;
+                    }
+                }
+                UiAction::ToggleQueue => {
+                    self.show_queue = !self.show_queue;
+                    if self.show_queue && self.last_tier == theme::LayoutTier::Compact {
+                        self.show_sidebar = false;
+                    }
+                }
                 UiAction::ToggleMiniMode => {
                     self.mini_mode = !self.mini_mode;
                     if !self.mini_mode {
@@ -605,6 +625,10 @@ impl YtFastApp {
                 self.mini_show_pl,
             );
             ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(
+                ui::mini_player::MINI_WIDTH,
+                ui::mini_player::MINI_SHADE_HEIGHT,
+            )));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::from(size)));
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                 if self.settings.always_on_top {
@@ -615,8 +639,11 @@ impl YtFastApp {
             ));
         } else {
             ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::from(
+                theme::MAIN_MIN_SIZE,
+            )));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::from(
-                MAIN_WINDOW_SIZE,
+                self.last_main_size,
             )));
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                 egui::WindowLevel::Normal,
@@ -645,6 +672,33 @@ impl YtFastApp {
     }
 
     fn draw_main_window(&mut self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
+        let screen = ctx.screen_rect();
+        let tier = theme::LayoutTier::from_width(screen.width());
+        let queue_auto = screen.width() >= theme::BREAKPOINT_QUEUE_AUTO;
+        let compact_height = screen.height() < theme::COMPACT_HEIGHT_THRESHOLD;
+
+        if tier != self.last_tier {
+            match tier {
+                theme::LayoutTier::Compact => {
+                    self.show_sidebar = false;
+                    self.show_queue = false;
+                }
+                theme::LayoutTier::Standard => {
+                    self.show_sidebar = true;
+                    self.show_queue = queue_auto;
+                }
+                theme::LayoutTier::Wide => {
+                    self.show_sidebar = true;
+                    self.show_queue = true;
+                }
+            }
+            self.last_tier = tier;
+            self.last_queue_auto_open = queue_auto;
+        } else if tier == theme::LayoutTier::Standard && queue_auto != self.last_queue_auto_open {
+            self.show_queue = queue_auto;
+            self.last_queue_auto_open = queue_auto;
+        }
+
         // Top search / link bar
         egui::TopBottomPanel::top("top_bar")
             .frame(
@@ -655,6 +709,22 @@ impl YtFastApp {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = theme::SPACE_SM;
 
+                    if theme::icon_button(
+                        ui,
+                        Icon::Sidebar,
+                        theme::TOPBAR_ICON_SIZE,
+                        if self.show_sidebar {
+                            IconBtnStyle::GhostAccent
+                        } else {
+                            IconBtnStyle::Ghost
+                        },
+                        "Toggle library sidebar",
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::ToggleSidebar);
+                    }
+
                     // Calm flat wordmark + accent dot
                     theme::status_dot(ui, theme::ACCENT, 7.0);
                     ui.label(
@@ -662,12 +732,19 @@ impl YtFastApp {
                             .size(16.0)
                             .color(theme::TEXT_PRIMARY),
                     );
-                    ui.add_space(theme::SPACE_MD);
+                    ui.add_space(theme::SPACE_SM);
 
-                    let right_controls_w = 186.0;
-                    let input_w = (ui.available_width() - right_controls_w).max(160.0);
+                    let right_controls_w = if tier == theme::LayoutTier::Compact {
+                        theme::TOPBAR_ICON_SIZE * 3.0 + theme::SPACE_SM * 3.0
+                    } else {
+                        theme::TOPBAR_SEARCH_BTN_WIDTH
+                            + theme::TOPBAR_ICON_SIZE * 2.0
+                            + theme::SPACE_SM * 3.0
+                    };
+                    let input_w =
+                        (ui.available_width() - right_controls_w).max(theme::SEARCH_INPUT_MIN_WIDTH);
                     let resp = ui.add_sized(
-                        [input_w, 30.0],
+                        [input_w, theme::TOPBAR_ICON_SIZE],
                         egui::TextEdit::singleline(&mut self.search_input)
                             .hint_text("Search YouTube or paste a link")
                             .vertical_align(Align::Center)
@@ -677,15 +754,29 @@ impl YtFastApp {
                         actions.push(UiAction::SubmitQuery(self.search_input.clone()));
                     }
 
-                    if theme::secondary_button(ui, "Search").clicked() {
+                    let search_clicked = if tier == theme::LayoutTier::Compact {
+                        theme::icon_button(
+                            ui,
+                            Icon::Search,
+                            theme::TOPBAR_ICON_SIZE,
+                            IconBtnStyle::Secondary,
+                            "Search",
+                        )
+                        .clicked()
+                    } else {
+                        theme::secondary_button(ui, "Search").clicked()
+                    };
+                    if search_clicked {
                         actions.push(UiAction::SubmitQuery(self.search_input.clone()));
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = theme::SPACE_SM;
+
                         if theme::icon_button(
                             ui,
                             Icon::MiniMode,
-                            30.0,
+                            theme::TOPBAR_ICON_SIZE,
                             IconBtnStyle::Secondary,
                             "Switch to Winamp mini-player (Ctrl+M)",
                         )
@@ -693,12 +784,29 @@ impl YtFastApp {
                         {
                             actions.push(UiAction::ToggleMiniMode);
                         }
+
+                        if theme::icon_button(
+                            ui,
+                            Icon::Queue,
+                            theme::TOPBAR_ICON_SIZE,
+                            if self.show_queue {
+                                IconBtnStyle::GhostAccent
+                            } else {
+                                IconBtnStyle::Ghost
+                            },
+                            "Toggle queue panel",
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::ToggleQueue);
+                        }
                     });
                 });
 
                 if matches!(self.ytdlp_status, YtDlpStatus::Missing) {
                     ui.add_space(theme::SPACE_SM);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(theme::SPACE_SM, theme::SPACE_XS);
                         theme::status_dot(ui, theme::WARNING, 6.0);
                         ui.label(
                             RichText::new("yt-dlp is required to resolve YouTube audio streams")
@@ -715,7 +823,8 @@ impl YtFastApp {
                 }
                 if let Some(err) = &self.status_notice {
                     ui.add_space(theme::SPACE_XS);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(theme::SPACE_SM, theme::SPACE_XS);
                         theme::status_dot(ui, theme::WARNING, 6.0);
                         ui.label(
                             RichText::new(err)
@@ -739,6 +848,7 @@ impl YtFastApp {
                         self.settings.eq,
                         &self.settings.custom_eq_presets,
                         &mut self.new_eq_preset_name,
+                        compact_height,
                         actions,
                     );
                     ui.add_space(theme::SPACE_SM);
@@ -746,172 +856,217 @@ impl YtFastApp {
                     ui.add_space(theme::SPACE_SM);
                 }
 
-                let current = self.queue.current().cloned();
-                let avail_w = ui.available_width();
-                let side_w = (avail_w * 0.27).clamp(180.0, 290.0);
-                let center_w = (avail_w - side_w * 2.0 - theme::SPACE_LG * 2.0).max(220.0);
+                let current = self.queue.current();
+                let avail_rect = ui.available_rect_before_wrap();
+                let (full_rect, _) = ui.allocate_exact_size(
+                    Vec2::new(avail_rect.width(), theme::PLAYER_BAR_HEIGHT),
+                    Sense::hover(),
+                );
+                let total_w = full_rect.width();
+                let compact_bar = total_w < theme::PLAYER_COMPACT_WIDTH;
+                let gap = if compact_bar {
+                    theme::SPACE_MD
+                } else {
+                    theme::SPACE_LG
+                };
+                let vol_w = if compact_bar {
+                    theme::PLAYER_VOLUME_WIDTH_COMPACT
+                } else {
+                    theme::PLAYER_VOLUME_WIDTH
+                };
+                let right_min = theme::PLAYER_ICON_SIZE * 2.0 + theme::SPACE_SM * 2.0 + vol_w;
+                let side_w = if compact_bar {
+                    let max_side =
+                        ((total_w - theme::PLAYER_CENTER_MIN_WIDTH - gap * 2.0) * 0.5)
+                            .max(right_min);
+                    (total_w * 0.25).clamp(right_min, max_side)
+                } else {
+                    (total_w * 0.28)
+                        .clamp(theme::PLAYER_SIDE_MIN_WIDTH, theme::PLAYER_SIDE_MAX_WIDTH)
+                };
 
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = theme::SPACE_LG;
+                let left_rect = Rect::from_min_max(
+                    full_rect.min,
+                    Pos2::new(full_rect.left() + side_w, full_rect.max.y),
+                );
+                let right_rect = Rect::from_min_max(
+                    Pos2::new(full_rect.right() - side_w, full_rect.min.y),
+                    full_rect.max,
+                );
+                let center_rect = Rect::from_min_max(
+                    Pos2::new((left_rect.right() + gap).min(right_rect.left()), full_rect.min.y),
+                    Pos2::new((right_rect.left() - gap).max(left_rect.right()), full_rect.max.y),
+                );
 
-                    // Left: Now playing track + Like icon
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(side_w, 54.0),
-                        egui::Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = theme::SPACE_SM;
-                            if let Some(track) = &current {
-                                let liked = self.library.liked_ids.contains(&track.id);
+                // Left Zone: Favorite + Track Title / Artist (strictly clipped to side_w)
+                ui.allocate_new_ui(
+                    egui::UiBuilder::new()
+                        .max_rect(left_rect)
+                        .layout(egui::Layout::left_to_right(Align::Center)),
+                    |ui| {
+                        ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
+                        ui.spacing_mut().item_spacing.x = theme::SPACE_SM;
+                        if let Some(track) = current {
+                            let liked = self.library.liked_ids.contains(&track.id);
+                            if theme::icon_button(
+                                ui,
+                                if liked {
+                                    Icon::HeartFilled
+                                } else {
+                                    Icon::Heart
+                                },
+                                theme::PLAYER_ICON_SIZE,
+                                if liked {
+                                    IconBtnStyle::GhostAccent
+                                } else {
+                                    IconBtnStyle::Ghost
+                                },
+                                if liked { "Unlike" } else { "Like" },
+                            )
+                            .clicked()
+                            {
+                                actions.push(UiAction::ToggleLike(track.clone()));
+                            }
+                            let text_w = ui.available_width().max(1.0);
+                            ui.vertical(|ui| {
+                                ui.set_width(text_w);
+                                ui.set_max_width(text_w);
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&track.title)
+                                            .size(theme::TYPE_BODY)
+                                            .color(theme::TEXT_PRIMARY),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&track.title);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&track.channel)
+                                            .size(theme::TYPE_SMALL)
+                                            .color(theme::TEXT_MUTED),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&track.channel);
+                            });
+                        } else {
+                            ui.label(
+                                RichText::new("Nothing playing")
+                                    .size(theme::TYPE_SMALL)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        }
+                    },
+                );
+
+                // Center Zone: Transport Controls + Scrubber (mathematically dead-center)
+                ui.allocate_new_ui(
+                    egui::UiBuilder::new()
+                        .max_rect(center_rect)
+                        .layout(egui::Layout::top_down(Align::Center)),
+                    |ui| {
+                        ui.set_clip_rect(center_rect.intersect(ui.clip_rect()));
+                        ui.spacing_mut().item_spacing.y = 4.0;
+
+                        // Top row: Centered transport buttons
+                        let transport_w =
+                            theme::PLAYER_ICON_SIZE * 3.0 + 36.0 + theme::SPACE_SM * 3.0;
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(transport_w, 36.0),
+                            egui::Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = theme::SPACE_SM;
+
                                 if theme::icon_button(
                                     ui,
-                                    if liked {
-                                        Icon::HeartFilled
-                                    } else {
-                                        Icon::Heart
-                                    },
-                                    28.0,
-                                    if liked {
-                                        IconBtnStyle::GhostAccent
-                                    } else {
-                                        IconBtnStyle::Ghost
-                                    },
-                                    if liked { "Unlike" } else { "Like" },
+                                    Icon::Prev,
+                                    theme::PLAYER_ICON_SIZE,
+                                    IconBtnStyle::Ghost,
+                                    "Previous (Ctrl+Left)",
                                 )
                                 .clicked()
                                 {
-                                    actions.push(UiAction::ToggleLike(track.clone()));
+                                    actions.push(UiAction::PreviousTrack);
                                 }
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 2.0;
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&track.title)
-                                                .size(theme::TYPE_BODY)
-                                                .color(theme::TEXT_PRIMARY),
-                                        )
-                                        .truncate(),
-                                    );
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&track.channel)
-                                                .size(theme::TYPE_SMALL)
-                                                .color(theme::TEXT_MUTED),
-                                        )
-                                        .truncate(),
-                                    );
-                                });
-                            } else {
-                                ui.label(
-                                    RichText::new("Nothing playing")
-                                        .size(theme::TYPE_SMALL)
-                                        .color(theme::TEXT_MUTED),
-                                );
-                            }
-                        },
-                    );
 
-                    // Center: Prominent Play/Pause transport + full-width scrubber
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(center_w, 54.0),
-                        egui::Layout::top_down(Align::Center),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.y = 4.0;
+                                let play_icon = match self.snapshot.phase {
+                                    PlaybackPhase::Playing => Icon::Pause,
+                                    _ => Icon::Play,
+                                };
+                                let play_tip = match self.snapshot.phase {
+                                    PlaybackPhase::Playing => "Pause (Space)",
+                                    PlaybackPhase::Loading => "Loading...",
+                                    _ => "Play (Space)",
+                                };
+                                if theme::icon_button(
+                                    ui,
+                                    play_icon,
+                                    36.0,
+                                    IconBtnStyle::PrimaryCircle,
+                                    play_tip,
+                                )
+                                .clicked()
+                                {
+                                    actions.push(UiAction::TogglePlayPause);
+                                }
 
-                            // Centered transport buttons
-                            let transport_w = 28.0 + 36.0 + 28.0 + 28.0 + theme::SPACE_SM * 3.0;
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(transport_w, 36.0),
-                                egui::Layout::left_to_right(Align::Center),
-                                |ui| {
-                                    ui.spacing_mut().item_spacing.x = theme::SPACE_SM;
+                                if theme::icon_button(
+                                    ui,
+                                    Icon::Next,
+                                    theme::PLAYER_ICON_SIZE,
+                                    IconBtnStyle::Ghost,
+                                    "Next (Ctrl+Right)",
+                                )
+                                .clicked()
+                                {
+                                    actions.push(UiAction::NextTrack);
+                                }
 
-                                    if theme::icon_button(
-                                        ui,
-                                        Icon::Prev,
-                                        28.0,
-                                        IconBtnStyle::Ghost,
-                                        "Previous (Ctrl+Left)",
-                                    )
-                                    .clicked()
-                                    {
-                                        actions.push(UiAction::PreviousTrack);
-                                    }
+                                let repeat_icon = match self.queue.repeat {
+                                    RepeatMode::One => Icon::RepeatOne,
+                                    _ => Icon::Repeat,
+                                };
+                                let repeat_style = if self.queue.repeat == RepeatMode::Off {
+                                    IconBtnStyle::Ghost
+                                } else {
+                                    IconBtnStyle::GhostAccent
+                                };
+                                let repeat_tip = format!("Repeat: {}", self.queue.repeat.label());
+                                if theme::icon_button(
+                                    ui,
+                                    repeat_icon,
+                                    theme::PLAYER_ICON_SIZE,
+                                    repeat_style,
+                                    &repeat_tip,
+                                )
+                                .clicked()
+                                {
+                                    actions.push(UiAction::CycleRepeat);
+                                }
+                            },
+                        );
 
-                                    let play_icon = match self.snapshot.phase {
-                                        PlaybackPhase::Playing => Icon::Pause,
-                                        _ => Icon::Play,
-                                    };
-                                    let play_tip = match self.snapshot.phase {
-                                        PlaybackPhase::Playing => "Pause (Space)",
-                                        PlaybackPhase::Loading => "Loading...",
-                                        _ => "Play (Space)",
-                                    };
-                                    if theme::icon_button(
-                                        ui,
-                                        play_icon,
-                                        36.0,
-                                        IconBtnStyle::PrimaryCircle,
-                                        play_tip,
-                                    )
-                                    .clicked()
-                                    {
-                                        actions.push(UiAction::TogglePlayPause);
-                                    }
+                        // Bottom row: Scrubber + tabular mono timecodes centered in center_rect
+                        let total = self
+                            .snapshot
+                            .duration_secs
+                            .or_else(|| current.and_then(|t| t.duration_secs.map(|d| d as f64)))
+                            .unwrap_or(1.0)
+                            .max(1.0);
+                        let pos = self.snapshot.position_secs.clamp(0.0, total);
+                        let time_w = theme::PLAYER_TIMECODE_WIDTH;
+                        let scrubber_row_w = center_rect
+                            .width()
+                            .clamp(160.0, theme::PLAYER_CENTER_MAX_WIDTH);
+                        let scrubber_w =
+                            (scrubber_row_w - time_w * 2.0 - theme::SPACE_SM * 2.0).max(60.0);
 
-                                    if theme::icon_button(
-                                        ui,
-                                        Icon::Next,
-                                        28.0,
-                                        IconBtnStyle::Ghost,
-                                        "Next (Ctrl+Right)",
-                                    )
-                                    .clicked()
-                                    {
-                                        actions.push(UiAction::NextTrack);
-                                    }
-
-                                    let repeat_icon = match self.queue.repeat {
-                                        RepeatMode::One => Icon::RepeatOne,
-                                        _ => Icon::Repeat,
-                                    };
-                                    let repeat_style = if self.queue.repeat == RepeatMode::Off {
-                                        IconBtnStyle::Ghost
-                                    } else {
-                                        IconBtnStyle::GhostAccent
-                                    };
-                                    let repeat_tip =
-                                        format!("Repeat: {}", self.queue.repeat.label());
-                                    if theme::icon_button(
-                                        ui,
-                                        repeat_icon,
-                                        28.0,
-                                        repeat_style,
-                                        &repeat_tip,
-                                    )
-                                    .clicked()
-                                    {
-                                        actions.push(UiAction::CycleRepeat);
-                                    }
-                                },
-                            );
-
-                            // Scrubber + tabular mono timecodes
-                            let total = self
-                                .snapshot
-                                .duration_secs
-                                .or_else(|| {
-                                    current
-                                        .as_ref()
-                                        .and_then(|t| t.duration_secs.map(|d| d as f64))
-                                })
-                                .unwrap_or(1.0)
-                                .max(1.0);
-                            let pos = self.snapshot.position_secs.clamp(0.0, total);
-                            let time_w = 40.0;
-                            let scrubber_w =
-                                (center_w - time_w * 2.0 - theme::SPACE_SM * 2.0).max(80.0);
-
-                            ui.horizontal(|ui| {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(scrubber_row_w, 18.0),
+                            egui::Layout::left_to_right(Align::Center),
+                            |ui| {
                                 ui.spacing_mut().item_spacing.x = theme::SPACE_SM;
                                 ui.add_sized(
                                     [time_w, 16.0],
@@ -938,161 +1093,172 @@ impl YtFastApp {
                                             .color(theme::TEXT_MUTED),
                                     ),
                                 );
-                            });
-                        },
-                    );
+                            },
+                        );
+                    },
+                );
 
-                    // Right: EQ toggle + Mute icon + Sleek volume slider
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(side_w, 54.0),
-                        egui::Layout::right_to_left(Align::Center),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = theme::SPACE_SM;
+                // Right Zone: EQ + Mute + Volume Slider (anchored flush to right edge)
+                ui.allocate_new_ui(
+                    egui::UiBuilder::new()
+                        .max_rect(right_rect)
+                        .layout(egui::Layout::right_to_left(Align::Center)),
+                    |ui| {
+                        ui.set_clip_rect(right_rect.intersect(ui.clip_rect()));
+                        ui.spacing_mut().item_spacing.x = theme::SPACE_SM;
 
-                            let mut vol = self.snapshot.volume;
-                            if theme::volume_slider(
-                                ui,
-                                ui.id().with("main_vol"),
-                                &mut vol,
-                                self.snapshot.muted,
-                                92.0,
-                            ) {
-                                actions.push(UiAction::SetVolume(vol));
-                            }
+                        let mut vol = self.snapshot.volume;
+                        if theme::volume_slider(
+                            ui,
+                            ui.id().with("main_vol"),
+                            &mut vol,
+                            self.snapshot.muted,
+                            vol_w,
+                        ) {
+                            actions.push(UiAction::SetVolume(vol));
+                        }
 
-                            let vol_icon = if self.snapshot.muted || self.snapshot.volume <= 0.001 {
-                                Icon::VolumeMute
+                        let vol_icon = if self.snapshot.muted || self.snapshot.volume <= 0.001 {
+                            Icon::VolumeMute
+                        } else {
+                            Icon::Volume
+                        };
+                        if theme::icon_button(
+                            ui,
+                            vol_icon,
+                            theme::PLAYER_ICON_SIZE,
+                            if self.snapshot.muted {
+                                IconBtnStyle::GhostAccent
                             } else {
-                                Icon::Volume
-                            };
-                            if theme::icon_button(
-                                ui,
-                                vol_icon,
-                                28.0,
-                                if self.snapshot.muted {
-                                    IconBtnStyle::GhostAccent
-                                } else {
-                                    IconBtnStyle::Ghost
-                                },
-                                if self.snapshot.muted { "Unmute" } else { "Mute" },
-                            )
-                            .clicked()
-                            {
-                                actions.push(UiAction::ToggleMute);
-                            }
+                                IconBtnStyle::Ghost
+                            },
+                            if self.snapshot.muted { "Unmute" } else { "Mute" },
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::ToggleMute);
+                        }
 
-                            let eq_active = self.show_eq || self.settings.eq.enabled;
-                            if theme::icon_button(
-                                ui,
-                                Icon::Sliders,
-                                28.0,
-                                if eq_active {
-                                    IconBtnStyle::GhostAccent
-                                } else {
-                                    IconBtnStyle::Ghost
-                                },
-                                if self.settings.eq.enabled {
-                                    "Equalizer (active)"
-                                } else {
-                                    "Toggle 10-band equalizer"
-                                },
-                            )
-                            .clicked()
-                            {
-                                actions.push(UiAction::ToggleEqPanel);
-                            }
-                        },
-                    );
-                });
-            });
-
-        // Left panel: Library & Local Playlists
-        egui::SidePanel::left("library_sidebar")
-            .frame(ui::theme::panel_frame(ui::theme::BG_DEEP))
-            .resizable(true)
-            .default_width(ui::theme::SIDEBAR_DEFAULT_WIDTH)
-            .min_width(ui::theme::SIDEBAR_MIN_WIDTH)
-            .max_width(320.0)
-            .show(ctx, |ui| {
-                ui::sidebar::draw(
-                    ui,
-                    &self.active_view,
-                    &self.library,
-                    &mut self.new_playlist_name,
-                    self.settings.close_to_tray,
-                    &self.ytdlp_status,
-                    actions,
+                        let eq_active = self.show_eq || self.settings.eq.enabled;
+                        if theme::icon_button(
+                            ui,
+                            Icon::Sliders,
+                            theme::PLAYER_ICON_SIZE,
+                            if eq_active {
+                                IconBtnStyle::GhostAccent
+                            } else {
+                                IconBtnStyle::Ghost
+                            },
+                            if self.settings.eq.enabled {
+                                "Equalizer (active)"
+                            } else {
+                                "Toggle 10-band equalizer"
+                            },
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::ToggleEqPanel);
+                        }
+                    },
                 );
             });
 
-        // Right panel: Queue + Autoplay
-        egui::SidePanel::right("queue_panel")
-            .frame(theme::panel_frame(theme::BG_DEEP))
-            .resizable(true)
-            .default_width(theme::QUEUE_DEFAULT_WIDTH)
-            .min_width(theme::QUEUE_MIN_WIDTH)
-            .max_width(360.0)
-            .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = theme::SPACE_SM;
-
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(
-                        RichText::new("Up next")
-                            .size(theme::TYPE_SUBHEADING)
-                            .color(theme::TEXT_PRIMARY),
+        // Left panel: Library & Local Playlists
+        if self.show_sidebar {
+            let (sb_default, sb_min) = if tier == theme::LayoutTier::Compact {
+                (theme::SIDEBAR_COMPACT_WIDTH, theme::SIDEBAR_COMPACT_WIDTH)
+            } else {
+                (theme::SIDEBAR_DEFAULT_WIDTH, theme::SIDEBAR_MIN_WIDTH)
+            };
+            egui::SidePanel::left("library_sidebar")
+                .frame(ui::theme::panel_frame(ui::theme::BG_DEEP))
+                .resizable(true)
+                .default_width(sb_default)
+                .min_width(sb_min)
+                .max_width(theme::SIDEBAR_MAX_WIDTH)
+                .show(ctx, |ui| {
+                    ui::sidebar::draw(
+                        ui,
+                        &self.active_view,
+                        &self.library,
+                        &mut self.new_playlist_name,
+                        self.settings.close_to_tray,
+                        &self.ytdlp_status,
+                        actions,
                     );
-                    ui.label(
-                        RichText::new(self.queue.upcoming().len().to_string())
-                            .font(FontId::monospace(theme::TYPE_MONO))
-                            .color(theme::TEXT_MUTED),
-                    );
-
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = theme::SPACE_XS;
-                        if !self.queue.upcoming().is_empty()
-                            && theme::ghost_button(ui, "Clear", false).clicked()
-                        {
-                            actions.push(UiAction::ClearQueue);
-                        }
-                        if theme::chip_button(ui, "Autoplay", self.queue.autoplay)
-                            .on_hover_text("Automatically queue related tracks")
-                            .clicked()
-                        {
-                            actions.push(UiAction::ToggleAutoplay);
-                        }
-                    });
                 });
+        }
 
-                ui.separator();
+        // Right panel: Queue + Autoplay
+        if self.show_queue {
+            egui::SidePanel::right("queue_panel")
+                .frame(theme::panel_frame(theme::BG_DEEP))
+                .resizable(true)
+                .default_width(theme::QUEUE_DEFAULT_WIDTH)
+                .min_width(theme::QUEUE_MIN_WIDTH)
+                .max_width(theme::QUEUE_MAX_WIDTH)
+                .show(ctx, |ui| {
+                    ui.spacing_mut().item_spacing.y = theme::SPACE_SM;
 
-                ScrollArea::vertical()
-                    .id_salt("queue_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = theme::SPACE_XS;
-                        if self.queue.upcoming().is_empty() {
-                            ui.add_space(theme::SPACE_SM);
-                            ui.label(
-                                RichText::new("Queue is empty")
-                                    .size(theme::TYPE_SMALL)
-                                    .color(theme::TEXT_MUTED),
-                            );
-                            return;
-                        }
-                        for (idx, track) in self.queue.upcoming().iter().enumerate() {
-                            let (clicked_row, clicked_remove) = queue_row(ui, idx, track);
-                            if clicked_remove {
-                                actions.push(UiAction::RemoveFromQueue(idx));
-                            } else if clicked_row {
-                                actions.push(UiAction::JumpToQueue(idx));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = theme::SPACE_XS;
+                        ui.label(
+                            RichText::new("Up next")
+                                .size(theme::TYPE_SUBHEADING)
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        ui.label(
+                            RichText::new(self.queue.upcoming().len().to_string())
+                                .font(FontId::monospace(theme::TYPE_MONO))
+                                .color(theme::TEXT_MUTED),
+                        );
+
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = theme::SPACE_XS;
+                            if !self.queue.upcoming().is_empty()
+                                && theme::ghost_button(ui, "Clear", false).clicked()
+                            {
+                                actions.push(UiAction::ClearQueue);
                             }
-                        }
+                            if theme::chip_button(ui, "Autoplay", self.queue.autoplay)
+                                .on_hover_text("Automatically queue related tracks")
+                                .clicked()
+                            {
+                                actions.push(UiAction::ToggleAutoplay);
+                            }
+                        });
                     });
-            });
 
-        // Central panel: Search / Liked / History / Local Playlist
-        let (heading, count, tracks, local_pl_id): (String, Option<usize>, Vec<Track>, Option<i64>) =
+                    ui.separator();
+
+                    ScrollArea::vertical()
+                        .id_salt("queue_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = theme::SPACE_XS;
+                            if self.queue.upcoming().is_empty() {
+                                ui.add_space(theme::SPACE_SM);
+                                ui.label(
+                                    RichText::new("Queue is empty")
+                                        .size(theme::TYPE_SMALL)
+                                        .color(theme::TEXT_MUTED),
+                                );
+                                return;
+                            }
+                            for (idx, track) in self.queue.upcoming().iter().enumerate() {
+                                let (clicked_row, clicked_remove) = queue_row(ui, idx, track);
+                                if clicked_remove {
+                                    actions.push(UiAction::RemoveFromQueue(idx));
+                                } else if clicked_row {
+                                    actions.push(UiAction::JumpToQueue(idx));
+                                }
+                            }
+                        });
+                });
+        }
+
+        // Central panel: Search / Liked / History / Local Playlist (zero-clone slice borrow)
+        let (heading, count, tracks, local_pl_id): (&str, Option<usize>, &[Track], Option<i64>) =
             match self.active_view {
                 ActiveView::Search => {
                     let c = if self.search_tracks.is_empty() {
@@ -1100,18 +1266,18 @@ impl YtFastApp {
                     } else {
                         Some(self.search_tracks.len())
                     };
-                    (self.search_title.clone(), c, self.search_tracks.clone(), None)
+                    (self.search_title.as_str(), c, &self.search_tracks, None)
                 }
                 ActiveView::Liked => (
-                    "Liked songs".to_owned(),
+                    "Liked songs",
                     Some(self.library.liked.len()),
-                    self.library.liked.clone(),
+                    &self.library.liked,
                     None,
                 ),
                 ActiveView::History => (
-                    "Recent history".to_owned(),
+                    "Recent history",
                     Some(self.library.history.len()),
-                    self.library.history.clone(),
+                    &self.library.history,
                     None,
                 ),
                 ActiveView::LocalPlaylist(id) => {
@@ -1123,146 +1289,200 @@ impl YtFastApp {
                         .map(|p| p.name.as_str())
                         .unwrap_or("Playlist");
                     (
-                        name.to_owned(),
+                        name,
                         Some(self.active_local_playlist_tracks.len()),
-                        self.active_local_playlist_tracks.clone(),
+                        &self.active_local_playlist_tracks,
                         Some(id),
                     )
                 }
             };
 
+        let h_margin = match tier {
+            theme::LayoutTier::Compact => theme::SPACE_MD,
+            theme::LayoutTier::Standard => theme::SPACE_LG,
+            theme::LayoutTier::Wide => theme::SPACE_XL,
+        };
+
         egui::CentralPanel::default()
             .frame(
                 theme::panel_frame(theme::BG_BASE)
-                    .inner_margin(Margin::symmetric(theme::SPACE_XL as i8, theme::SPACE_LG as i8)),
+                    .inner_margin(Margin::symmetric(h_margin as i8, theme::SPACE_LG as i8)),
             )
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = theme::SPACE_MD;
+                let avail_w = ui.available_width();
+                let avail_h = ui.available_height();
+                let content_w = avail_w.min(theme::CENTRAL_MAX_CONTENT_WIDTH);
+                let side_pad = ((avail_w - content_w) * 0.5).max(0.0);
 
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = theme::SPACE_SM;
-                    ui.label(
-                        RichText::new(&heading)
-                            .size(theme::TYPE_HEADING)
-                            .color(theme::TEXT_PRIMARY),
-                    );
-                    if let Some(n) = count {
-                        ui.label(
-                            RichText::new(format!("{n}"))
-                                .font(FontId::monospace(theme::TYPE_MONO))
-                                .color(theme::TEXT_MUTED),
-                        );
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    if side_pad > 0.5 {
+                        ui.add_space(side_pad);
                     }
-                    if self.loading_search && self.active_view == ActiveView::Search {
-                        ui.spinner();
-                    }
-                    if self.active_view == ActiveView::Search && self.imported_playlist.is_some() {
-                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            if theme::primary_button(ui, "Save to library")
-                                .on_hover_text(
-                                    "Save this YouTube playlist to your local SQLite library",
-                                )
-                                .clicked()
-                            {
-                                actions.push(UiAction::SaveImportedPlaylist);
-                            }
-                        });
-                    }
-                });
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(content_w, avail_h),
+                        egui::Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = theme::SPACE_MD;
 
-                ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = theme::SPACE_SM;
+                                let save_w = if self.active_view == ActiveView::Search
+                                    && self.imported_playlist.is_some()
+                                {
+                                    132.0
+                                } else {
+                                    0.0
+                                };
+                                let badge_w = if count.is_some() { 40.0 } else { 0.0 };
+                                let spinner_w =
+                                    if self.loading_search && self.active_view == ActiveView::Search
+                                    {
+                                        24.0
+                                    } else {
+                                        0.0
+                                    };
+                                let heading_w = (ui.available_width() - save_w - badge_w - spinner_w)
+                                    .max(80.0);
 
-                ScrollArea::vertical()
-                    .id_salt("tracks_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = theme::SPACE_XS;
-
-                        if tracks.is_empty() && !self.loading_search {
-                            ui.add_space(theme::SPACE_XL);
-                            match self.active_view {
-                                ActiveView::Search => {
-                                    ui.label(
-                                        RichText::new(
-                                            "Search for a track above or paste any YouTube video or playlist link",
+                                ui.scope(|ui| {
+                                    ui.set_max_width(heading_w);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(heading)
+                                                .size(theme::TYPE_HEADING)
+                                                .color(theme::TEXT_PRIMARY),
                                         )
-                                        .size(theme::TYPE_BODY)
-                                        .color(theme::TEXT_SECONDARY),
-                                    );
-                                    ui.add_space(theme::SPACE_SM);
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        ui.label(
-                                            RichText::new("Global shortcuts")
-                                                .size(theme::TYPE_SMALL)
-                                                .color(theme::TEXT_MUTED),
-                                        );
-                                        theme::keycap(ui, "Ctrl+Alt+Space");
-                                        ui.label(
-                                            RichText::new("Play")
-                                                .size(theme::TYPE_SMALL)
-                                                .color(theme::TEXT_MUTED),
-                                        );
-                                        theme::keycap(ui, "Ctrl+Alt+←/→");
-                                        ui.label(
-                                            RichText::new("Skip")
-                                                .size(theme::TYPE_SMALL)
-                                                .color(theme::TEXT_MUTED),
-                                        );
-                                        theme::keycap(ui, "Ctrl+Alt+↑/↓");
-                                        ui.label(
-                                            RichText::new("Volume")
-                                                .size(theme::TYPE_SMALL)
-                                                .color(theme::TEXT_MUTED),
-                                        );
-                                    });
-                                }
-                                ActiveView::Liked => {
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(heading);
+                                });
+
+                                if let Some(n) = count {
                                     ui.label(
-                                        RichText::new(
-                                            "No liked songs yet — click the heart on any track to save it here",
-                                        )
-                                        .size(theme::TYPE_BODY)
-                                        .color(theme::TEXT_MUTED),
-                                    );
-                                }
-                                ActiveView::History => {
-                                    ui.label(
-                                        RichText::new("Tracks you play will appear here")
-                                            .size(theme::TYPE_BODY)
+                                        RichText::new(format!("{n}"))
+                                            .font(FontId::monospace(theme::TYPE_MONO))
                                             .color(theme::TEXT_MUTED),
                                     );
                                 }
-                                ActiveView::LocalPlaylist(_) => {
-                                    ui.label(
-                                        RichText::new(
-                                            "This playlist is empty — add tracks from Search or Liked songs",
-                                        )
-                                        .size(theme::TYPE_BODY)
-                                        .color(theme::TEXT_MUTED),
+                                if self.loading_search && self.active_view == ActiveView::Search {
+                                    ui.spinner();
+                                }
+                                if self.active_view == ActiveView::Search
+                                    && self.imported_playlist.is_some()
+                                {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            if theme::primary_button(ui, "Save to library")
+                                                .on_hover_text(
+                                                    "Save this YouTube playlist to your local SQLite library",
+                                                )
+                                                .clicked()
+                                            {
+                                                actions.push(UiAction::SaveImportedPlaylist);
+                                            }
+                                        },
                                     );
                                 }
-                            }
-                            return;
-                        }
+                            });
 
-                        let current_id = self.queue.current().map(|t| t.id.as_str());
-                        for (idx, track) in tracks.iter().enumerate() {
-                            let is_playing = current_id == Some(track.id.as_str());
-                            let is_liked = self.library.liked_ids.contains(&track.id);
-                            draw_track_row(
-                                ui,
-                                idx,
-                                track,
-                                &tracks,
-                                is_playing,
-                                is_liked,
-                                local_pl_id,
-                                &self.library.playlists,
-                                actions,
-                            );
-                        }
-                    });
+                            ui.separator();
+
+                            ScrollArea::vertical()
+                                .id_salt("tracks_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = theme::SPACE_XS;
+
+                                    if tracks.is_empty() && !self.loading_search {
+                                        ui.add_space(theme::SPACE_XL);
+                                        match self.active_view {
+                                            ActiveView::Search => {
+                                                ui.label(
+                                                    RichText::new(
+                                                        "Search for a track above or paste any YouTube video or playlist link",
+                                                    )
+                                                    .size(theme::TYPE_BODY)
+                                                    .color(theme::TEXT_SECONDARY),
+                                                );
+                                                ui.add_space(theme::SPACE_SM);
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    ui.label(
+                                                        RichText::new("Global shortcuts")
+                                                            .size(theme::TYPE_SMALL)
+                                                            .color(theme::TEXT_MUTED),
+                                                    );
+                                                    theme::keycap(ui, "Ctrl+Alt+Space");
+                                                    ui.label(
+                                                        RichText::new("Play")
+                                                            .size(theme::TYPE_SMALL)
+                                                            .color(theme::TEXT_MUTED),
+                                                    );
+                                                    theme::keycap(ui, "Ctrl+Alt+←/→");
+                                                    ui.label(
+                                                        RichText::new("Skip")
+                                                            .size(theme::TYPE_SMALL)
+                                                            .color(theme::TEXT_MUTED),
+                                                    );
+                                                    theme::keycap(ui, "Ctrl+Alt+↑/↓");
+                                                    ui.label(
+                                                        RichText::new("Volume")
+                                                            .size(theme::TYPE_SMALL)
+                                                            .color(theme::TEXT_MUTED),
+                                                    );
+                                                });
+                                            }
+                                            ActiveView::Liked => {
+                                                ui.label(
+                                                    RichText::new(
+                                                        "No liked songs yet — click the heart on any track to save it here",
+                                                    )
+                                                    .size(theme::TYPE_BODY)
+                                                    .color(theme::TEXT_MUTED),
+                                                );
+                                            }
+                                            ActiveView::History => {
+                                                ui.label(
+                                                    RichText::new("Tracks you play will appear here")
+                                                        .size(theme::TYPE_BODY)
+                                                        .color(theme::TEXT_MUTED),
+                                                );
+                                            }
+                                            ActiveView::LocalPlaylist(_) => {
+                                                ui.label(
+                                                    RichText::new(
+                                                        "This playlist is empty — add tracks from Search or Liked songs",
+                                                    )
+                                                    .size(theme::TYPE_BODY)
+                                                    .color(theme::TEXT_MUTED),
+                                                );
+                                            }
+                                        }
+                                        return;
+                                    }
+
+                                    let current_id = self.queue.current().map(|t| t.id.as_str());
+                                    for (idx, track) in tracks.iter().enumerate() {
+                                        let is_playing = current_id == Some(track.id.as_str());
+                                        let is_liked = self.library.liked_ids.contains(&track.id);
+                                        draw_track_row(
+                                            ui,
+                                            idx,
+                                            track,
+                                            tracks,
+                                            is_playing,
+                                            is_liked,
+                                            local_pl_id,
+                                            &self.library.playlists,
+                                            actions,
+                                        );
+                                    }
+                                });
+                        },
+                    );
+                });
             });
     }
 }
@@ -1317,6 +1537,12 @@ impl eframe::App for YtFastApp {
                     &mut actions,
                 );
             } else {
+                if let Some(rect) = ctx.input(|i| i.viewport().inner_rect)
+                    && rect.width() >= theme::MAIN_MIN_SIZE[0]
+                    && rect.height() >= theme::MAIN_MIN_SIZE[1]
+                {
+                    self.last_main_size = [rect.width(), rect.height()];
+                }
                 self.draw_main_window(ctx, &mut actions);
             }
         }
@@ -1427,24 +1653,23 @@ fn queue_row(ui: &mut Ui, idx: usize, track: &Track) -> (bool, bool) {
 
         let text_left = rect.left() + 30.0;
         let max_w = (rect.right() - right_reserved - text_left).max(20.0);
-        let clip = Rect::from_min_max(
-            Pos2::new(text_left, rect.top()),
-            Pos2::new(text_left + max_w, rect.bottom()),
-        );
-        let clipped = painter.with_clip_rect(clip);
-        clipped.text(
+        theme::paint_truncated_text(
+            painter,
             Pos2::new(text_left, rect.center().y - 8.0),
-            Align2::LEFT_CENTER,
+            Align::Center,
             &track.title,
             FontId::proportional(13.0),
             theme::TEXT_PRIMARY,
+            max_w,
         );
-        clipped.text(
+        theme::paint_truncated_text(
+            painter,
             Pos2::new(text_left, rect.center().y + 9.0),
-            Align2::LEFT_CENTER,
-            format!("{} · {}", track.channel, track.display_duration()),
+            Align::Center,
+            &format!("{} · {}", track.channel, track.display_duration()),
             FontId::proportional(11.0),
             theme::TEXT_MUTED,
+            max_w,
         );
     }
 
@@ -1489,6 +1714,7 @@ fn draw_track_row(
         .corner_radius(CornerRadius::same(theme::RADIUS_MD))
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
+            let compact_row = ui.available_width() < theme::TRACK_ROW_COMPACT_WIDTH;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = theme::SPACE_SM;
 
@@ -1549,10 +1775,17 @@ fn draw_track_row(
                 }
 
                 // Right-aligned metadata & actions
-                let right_w = 196.0
-                    + if playlists.is_empty() { 0.0 } else { 44.0 }
-                    + if local_pl_id.is_some() { 30.0 } else { 0.0 };
-                let title_w = (ui.available_width() - right_w).max(120.0);
+                let right_w = if compact_row {
+                    theme::TRACK_DURATION_WIDTH + 24.0 + theme::SPACE_SM * 2.0
+                } else {
+                    theme::TRACK_DURATION_WIDTH
+                        + 56.0
+                        + 64.0
+                        + if playlists.is_empty() { 0.0 } else { 48.0 }
+                        + if local_pl_id.is_some() { 28.0 } else { 0.0 }
+                        + 24.0
+                };
+                let title_w = (ui.available_width() - right_w).max(60.0);
 
                 ui.allocate_ui_with_layout(
                     Vec2::new(title_w, 36.0),
@@ -1569,7 +1802,8 @@ fn draw_track_row(
                                 .truncate()
                                 .sense(Sense::click()),
                             )
-                            .on_hover_cursor(CursorIcon::PointingHand);
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(&track.title);
                         if title_resp.double_clicked() {
                             actions.push(UiAction::PlayFromList {
                                 tracks: tracks.to_vec(),
@@ -1592,7 +1826,7 @@ fn draw_track_row(
 
                     // Tabular mono duration pinned to right edge
                     ui.add_sized(
-                        [46.0, 20.0],
+                        [theme::TRACK_DURATION_WIDTH, 20.0],
                         egui::Label::new(
                             RichText::new(track.display_duration())
                                 .font(FontId::monospace(theme::TYPE_MONO))
@@ -1600,53 +1834,107 @@ fn draw_track_row(
                         ),
                     );
 
-                    if let Some(pl_id) = local_pl_id
-                        && theme::icon_button(
+                    if compact_row {
+                        let more_resp = theme::icon_button(
                             ui,
-                            Icon::Close,
+                            Icon::More,
                             24.0,
                             IconBtnStyle::Ghost,
-                            "Remove from playlist",
-                        )
-                        .clicked()
-                    {
-                        actions.push(UiAction::RemoveTrackFromPlaylist {
-                            playlist_id: pl_id,
-                            index: idx,
-                        });
-                    }
-
-                    if !playlists.is_empty() {
-                        ui.menu_button(
-                            RichText::new("+PL")
-                                .size(theme::TYPE_SMALL)
-                                .color(theme::TEXT_SECONDARY),
+                            "Track actions",
+                        );
+                        let popup_id = row_id.with("more_popup");
+                        if more_resp.clicked() {
+                            ui.memory_mut(|m| m.toggle_popup(popup_id));
+                        }
+                        egui::popup_below_widget(
+                            ui,
+                            popup_id,
+                            &more_resp,
+                            PopupCloseBehavior::CloseOnClickOutside,
                             |ui| {
-                                for pl in playlists {
-                                    if ui.button(&pl.name).clicked() {
-                                        actions.push(UiAction::AddTrackToPlaylist {
-                                            playlist_id: pl.id,
-                                            track: track.clone(),
-                                        });
-                                        ui.close_menu();
-                                    }
+                                ui.set_min_width(150.0);
+                                if ui.button("Play next").clicked() {
+                                    actions.push(UiAction::PlayNext(track.clone()));
+                                    ui.memory_mut(|m| m.close_popup());
+                                }
+                                if ui.button("Add to queue").clicked() {
+                                    actions.push(UiAction::Enqueue(track.clone()));
+                                    ui.memory_mut(|m| m.close_popup());
+                                }
+                                if !playlists.is_empty() {
+                                    ui.menu_button("Add to playlist", |ui| {
+                                        for pl in playlists {
+                                            if ui.button(&pl.name).clicked() {
+                                                actions.push(UiAction::AddTrackToPlaylist {
+                                                    playlist_id: pl.id,
+                                                    track: track.clone(),
+                                                });
+                                                ui.close_menu();
+                                                ui.memory_mut(|m| m.close_popup());
+                                            }
+                                        }
+                                    });
+                                }
+                                if let Some(pl_id) = local_pl_id
+                                    && ui.button("Remove from playlist").clicked()
+                                {
+                                    actions.push(UiAction::RemoveTrackFromPlaylist {
+                                        playlist_id: pl_id,
+                                        index: idx,
+                                    });
+                                    ui.memory_mut(|m| m.close_popup());
                                 }
                             },
                         );
-                    }
+                    } else {
+                        if let Some(pl_id) = local_pl_id
+                            && theme::icon_button(
+                                ui,
+                                Icon::Close,
+                                24.0,
+                                IconBtnStyle::Ghost,
+                                "Remove from playlist",
+                            )
+                            .clicked()
+                        {
+                            actions.push(UiAction::RemoveTrackFromPlaylist {
+                                playlist_id: pl_id,
+                                index: idx,
+                            });
+                        }
 
-                    if theme::ghost_button(ui, "Queue", false)
-                        .on_hover_text("Add to end of queue")
-                        .clicked()
-                    {
-                        actions.push(UiAction::Enqueue(track.clone()));
-                    }
+                        if !playlists.is_empty() {
+                            ui.menu_button(
+                                RichText::new("+PL")
+                                    .size(theme::TYPE_SMALL)
+                                    .color(theme::TEXT_SECONDARY),
+                                |ui| {
+                                    for pl in playlists {
+                                        if ui.button(&pl.name).clicked() {
+                                            actions.push(UiAction::AddTrackToPlaylist {
+                                                playlist_id: pl.id,
+                                                track: track.clone(),
+                                            });
+                                            ui.close_menu();
+                                        }
+                                    }
+                                },
+                            );
+                        }
 
-                    if theme::ghost_button(ui, "Next", false)
-                        .on_hover_text("Play next")
-                        .clicked()
-                    {
-                        actions.push(UiAction::PlayNext(track.clone()));
+                        if theme::ghost_button(ui, "Queue", false)
+                            .on_hover_text("Add to end of queue")
+                            .clicked()
+                        {
+                            actions.push(UiAction::Enqueue(track.clone()));
+                        }
+
+                        if theme::ghost_button(ui, "Next", false)
+                            .on_hover_text("Play next")
+                            .clicked()
+                        {
+                            actions.push(UiAction::PlayNext(track.clone()));
+                        }
                     }
                 });
             });
