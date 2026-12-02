@@ -91,5 +91,5 @@ cargo run --release
   - Always run `cargo check --workspace --all-targets` (0 warnings on touched files).
   - Run `cargo test --workspace --lib --bins` after any logic, core, youtube, or audio changes.
   - Run `cargo test -p ytfast-app --test windows_tray_e2e -- --nocapture` whenever touching `platform/`, `backend.rs` wakeups, or `app.rs` window/tray lifecycle — verify `hidden_tray_window_does_not_spin_cpu` stays near `0 ms`.
-- **Automatic docs sync on commit:** Whenever the user asks to commit changes, automatically update relevant docs (`docs/DEVELOPMENT_AND_OPTIMIZATION.{en,vi}.md`, `AGENTS.md`, and `README.md` when architecture, optimizations, commands, or constraints change) and stage them in the same commit without waiting to be asked.
+- **Automatic docs sync on commit:** Whenever the user asks to commit changes, automatically update relevant docs (`docs/DEVELOPMENT_AND_OPTIMIZATION.{en,vi}.md`, `.agents/AGENTS.md`, and `README.md` when architecture, optimizations, commands, or constraints change) and stage them in the same commit without waiting to be asked.
 - **Git hygiene:** Inspect `git status -s` before staging; never commit generated `dist/`, `target/`, or `.vs/` artifacts, and never push without explicit user instruction.
