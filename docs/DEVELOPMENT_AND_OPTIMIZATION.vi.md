@@ -36,7 +36,7 @@ ytfast/
 
 ## 3. Quá Trình Phát Triển Theo Từng Giai Đoạn
 
-### Giai đoạn 1 — MVP Cốt Lõi (`386196b`)
+### Giai đoạn 1 — MVP Cốt Lõi (`94033c0`)
 Xây dựng toàn bộ khung ứng dụng 4 crates và pipeline phát nhạc đầu tiên:
 - **`ytfast-core`**: Định nghĩa `Track`, `PlayQueue` (Repeat Off/All/One, Autoplay), bộ phân tích URL YouTube/YouTube Music (`link.rs`).
 - **`ytfast-youtube`**: Kết hợp **InnerTube** (tìm kiếm nhanh, lấy danh sách gợi ý liên quan) và **`yt-dlp`** (lấy trực tiếp stream M4A/AAC ổn định kèm bộ nhớ đệm thời hạn URL `cache.rs`).
@@ -45,7 +45,7 @@ Xây dựng toàn bộ khung ứng dụng 4 crates và pipeline phát nhạc đ�
   - `AudioEngine` (`engine.rs`): giải mã M4A/AAC/MP3/Vorbis bằng `symphonia` (thuần Rust), `LinearResampler` chuyển sample rate, `EqProcessor` 10-band biquad (`eq.rs`), `SpectrumTap` 16-band FFT (`vis.rs`), xuất âm thanh qua `cpal` với buffer `100 ms` chống rè khi CPU game tăng đột biến.
 - **`ytfast-app`**: Giao diện chính + Winamp-style Mini-Player (`Ctrl+M`), Shade Mode, Always-on-Top.
 
-### Giai đoạn 2 — Thư Viện Cục Bộ & Tích Hợp Hệ Điều Hành (`5b1f279`)
+### Giai đoạn 2 — Thư Viện Cục Bộ & Tích Hợp Hệ Điều Hành (`b82dbd3`)
 Hoàn thiện khả năng dùng hàng ngày và điều khiển trong game không cần Alt+Tab:
 - **SQLite Library (`db.rs`)**: Lưu trữ cục bộ `Liked Songs`, `Recent History`, `Local Playlists` và playlist YouTube đã lưu (`library.db`).
 - **Atomic Settings (`settings.rs`)**: Ghi `settings.json` an toàn theo cơ chế `write .tmp -> sync_all -> rename`, tránh hỏng cấu hình khi mất điện/crash; hỗ trợ chế độ portable nếu có thư mục `ytfast-data` cạnh file `.exe`.
@@ -54,25 +54,25 @@ Hoàn thiện khả năng dùng hàng ngày và điều khiển trong game khôn
   - **SMTC Media Keys (`media_keys.rs`)**: Tích hợp phím media bàn phím và overlay Windows qua `souvlaki`.
   - **Global Hotkeys (`hotkeys.rs`)**: Phím tắt toàn cục `Ctrl+Alt + Space / ← → / ↑ ↓` không đụng phím game, cho phép tăng/giảm âm lượng riêng của `ytfast`.
 
-### Giai đoạn 3 — Audio Mastering & Winamp Deck Nâng Cao (`7dc8631`)
+### Giai đoạn 3 — Audio Mastering & Winamp Deck Nâng Cao (`ce54807`)
 Nâng cấp DSP và khả năng tùy biến âm thanh:
 - **8 ms Lookahead Peak Limiter (`limiter.rs`)**: Trì hoãn tín hiệu 8 ms để giảm gain mượt mà *trước* khi đỉnh tín hiệu bị EQ boost chạm ngưỡng `0.98`, triệt tiêu hiện tượng clipping mà không làm biến màu đoạn nhạc nhỏ.
 - **Stereo Balance & Mono Downmix (`eq.rs`)**: Hữu ích khi chơi game chỉ đeo 1 bên tai nghe; vẫn hoạt động ngay cả khi 10-band EQ ở trạng thái bypass.
 - **Custom EQ Presets**: Lưu, áp dụng và xóa preset EQ tùy chỉnh của người dùng.
 - **Visualizer nâng cấp (`vis.rs`, `mini_player.rs`)**: Bổ sung chế độ **Oscilloscope** 64 điểm, thanh peak-hold rơi chậm kiểu Winamp, cùng 2 ngăn kéo gấp gọn `EQ` và `PL` (Queue) gắn trực tiếp trong Mini-Player.
 
-### Giai đoạn 3.5 — Sửa Lỗi System Tray & Bộ Test E2E Win32 (`2eeea8d`)
+### Giai đoạn 3.5 — Sửa Lỗi System Tray & Bộ Test E2E Win32 (`e8f5709`)
 Khắc phục hàng loạt lỗi thực tế trên Windows (wakeup khi ẩn, thoát sạch không để lại ghost icon, lỗi `cbSize` của struct Win32) và xây dựng bộ kiểm thử tự động `crates/ytfast-app/tests/windows_tray_e2e.rs`:
 - Chạy binary `ytfast.exe` thật với `YTFAST_DATA_DIR` cô lập.
 - Gửi trực tiếp thông điệp Win32 (`WM_CLOSE`, `WM_COMMAND`) kiểm tra toàn bộ vòng đời: đóng xuống tray, khôi phục, điều khiển phát nhạc khi đang ẩn mà không cướp focus, bật/tắt Mini-Player, thoát sạch với exit code `0`.
 
-### Giai đoạn 4 — Tự Động Tải/Cập Nhật `yt-dlp` Có Xác Thực SHA-256 & CI/CD (`d25fb26`)
+### Giai đoạn 4 — Tự Động Tải/Cập Nhật `yt-dlp` Có Xác Thực SHA-256 & CI/CD (`2673718`)
 - **`ytdlp.rs`**: Tải bản phát hành chính thức `yt-dlp.exe` từ GitHub, đối chiếu nghiêm ngặt mã băm **SHA-256** với `SHA2-256SUMS` bằng `ring`, ghi atomic và hot-swap trực tiếp mà không cần khởi động lại app. Ẩn hoàn toàn cửa sổ console bằng cờ `CREATE_NO_WINDOW` (`0x0800_0000`).
 - **Packaging & CI**: Thêm `scripts/package-windows.ps1` (xuất file ZIP portable + `SHA256SUMS.txt`), `LICENSE` (MIT), và GitHub Actions `.github/workflows/ci.yml` tự động chạy unit tests, đóng gói và phát hành Release khi đẩy tag `v*`.
 
 ---
 
-## 4. Tái Thiết Kế Giao Diện (`unslop` + `design.md`) (`7f7dda7`)
+## 4. Tái Thiết Kế Giao Diện (`unslop` + `design.md`) (`b98f551`)
 
 Từ bản MVP dùng widget `egui` mặc định (nhiều border thừa, chữ in hoa, ký tự ASCII làm nút bấm, màu đỏ và xanh neon tranh chấp nhau), toàn bộ UI được thiết kế lại theo hệ thống tập trung:
 
@@ -96,7 +96,7 @@ Từ bản MVP dùng widget `egui` mặc định (nhiều border thừa, chữ i
 
 Đây là chặng tối ưu chuyên sâu nhất của dự án, đi qua **2 vòng phân tích và đo đạc thực nghiệm**.
 
-### Vòng 1 — Tối Ưu Audio Engine, DSP, FFT & Gating UI (`9975118`)
+### Vòng 1 — Tối Ưu Audio Engine, DSP, FFT & Gating UI (`1c2da1a`)
 
 **Các nút cổ chai phát hiện được khi kiểm toán code:**
 1. **UI repaint 5 Hz – 30 Hz khi ẩn/thu nhỏ**: `backend.rs` gọi `audio_ctx.request_repaint()` mỗi `200 ms` bất kể cửa sổ đang mở hay ẩn; `app.rs` chưa kiểm tra trạng thái `viewport().minimized` nên khi thu nhỏ xuống taskbar vẫn render 30 FPS ở Mini-Player.
@@ -125,7 +125,7 @@ Từ bản MVP dùng widget `egui` mặc định (nhiều border thừa, chữ i
 
 ---
 
-### Vòng 2 — Điều Tra & Triệt Tiêu Lỗi Spin 1 Core Của `SW_HIDE` Trên Windows (`99ec0b5`)
+### Vòng 2 — Điều Tra & Triệt Tiêu Lỗi Spin 1 Core Của `SW_HIDE` Trên Windows (`b9724db`)
 
 **Phát hiện thực nghiệm trên Windows desktop (`cargo run --release`):**
 Sau Vòng 1, đo thực tế trong Task Manager cho thấy một sự tương phản cực kỳ rõ ràng:

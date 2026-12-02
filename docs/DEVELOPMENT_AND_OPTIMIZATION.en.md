@@ -36,7 +36,7 @@ ytfast/
 
 ## 3. Development Timeline by Phase
 
-### Phase 1 — Initial MVP (`386196b`)
+### Phase 1 — Initial MVP (`94033c0`)
 Established the 4-crate workspace and end-to-end streaming playback pipeline:
 - **`ytfast-core`**: `Track` model, `PlayQueue` (Repeat Off/All/One, Autoplay deduplication), and YouTube / YouTube Music link parser (`link.rs`).
 - **`ytfast-youtube`**: Hybrid backend combining **InnerTube** (fast search and related-track recommendations) with **`yt-dlp`** (reliable direct M4A/AAC stream URLs with expiry-aware caching in `cache.rs`).
@@ -45,7 +45,7 @@ Established the 4-crate workspace and end-to-end streaming playback pipeline:
   - `AudioEngine` (`engine.rs`): pure-Rust `symphonia` decoding (M4A/AAC/MP3/Vorbis/PCM), `LinearResampler` for sample-rate conversion, 10-band peaking `EqProcessor` (`eq.rs`), 16-bar `SpectrumTap` FFT (`vis.rs`), and `cpal` output with `100 ms` buffering to survive gaming CPU spikes without crackles.
 - **`ytfast-app`**: Main desktop shell + Winamp-style Mini-Player (`Ctrl+M`), Shade Mode, and Always-on-Top.
 
-### Phase 2 — Local Library & OS Integration (`5b1f279`)
+### Phase 2 — Local Library & OS Integration (`b82dbd3`)
 Added persistent personal library management and zero-Alt+Tab in-game controls:
 - **SQLite Library (`db.rs`)**: Local persistence (`library.db`) for Liked Songs, Recent History, Local Playlists, and saved YouTube playlists.
 - **Atomic Settings (`settings.rs`)**: Crash-safe `settings.json` persistence (`write .tmp -> sync_all -> rename`) with portable mode support via a sibling `ytfast-data/` folder.
@@ -54,25 +54,25 @@ Added persistent personal library management and zero-Alt+Tab in-game controls:
   - **SMTC Media Keys (`media_keys.rs`)**: Hardware media keys and Windows System Media Transport Controls overlay via `souvlaki`.
   - **Global Hotkeys (`hotkeys.rs`)**: Gaming-friendly global bindings (`Ctrl+Alt + Space / ← → / ↑ ↓`) including independent app volume control.
 
-### Phase 3 — Audio Mastering & Winamp Mini-Deck (`7dc8631`)
+### Phase 3 — Audio Mastering & Winamp Mini-Deck (`ce54807`)
 Upgraded the DSP chain and mini-player deck:
 - **8 ms Lookahead Peak Limiter (`limiter.rs`)**: Delays output by 8 ms to attenuate gain smoothly *ahead* of EQ-boosted transients crossing the `0.98` ceiling, preventing harsh clipping while leaving quiet passages transparent.
 - **Stereo Balance & Mono Downmix (`eq.rs`)**: Useful when gaming with one earbud; applies even when the 10-band EQ is bypassed.
 - **Custom EQ Presets**: Save, recall, and delete user-defined EQ curves.
 - **Enhanced Visualizer & Drawers (`vis.rs`, `mini_player.rs`)**: Added 64-point **Oscilloscope** mode, falling Winamp peak-hold caps, and inline stackable `EQ` and `PL` (Queue) drawers inside the mini-player.
 
-### Phase 3.5 — Windows Tray Reliability & Live Win32 E2E Tests (`2eeea8d`)
+### Phase 3.5 — Windows Tray Reliability & Live Win32 E2E Tests (`e8f5709`)
 Fixed real-world Windows tray edge cases (hidden wakeup, clean quit with zero ghost tray icons, Win32 `cbSize` bugs) and added a live Win32 E2E test harness in `crates/ytfast-app/tests/windows_tray_e2e.rs`:
 - Spawns the real `ytfast.exe` binary with an isolated `YTFAST_DATA_DIR`.
 - Drives native Win32 messages (`WM_CLOSE`, `WM_COMMAND`) to verify hiding to tray, restoring, background playback menu controls without stealing focus, toggling Mini-Player mode, and clean exit code `0`.
 
-### Phase 4 — SHA-256 Verified `yt-dlp` Updater & CI/Release (`d25fb26`)
+### Phase 4 — SHA-256 Verified `yt-dlp` Updater & CI/Release (`2673718`)
 - **`ytdlp.rs`**: Built-in downloader/updater that fetches official `yt-dlp.exe` releases from GitHub, strictly verifies **SHA-256** against `SHA2-256SUMS` via `ring`, atomically replaces the binary, and hot-swaps live without restarting. Suppresses console flashes via `CREATE_NO_WINDOW` (`0x0800_0000`).
 - **Packaging & CI**: Added `scripts/package-windows.ps1` (portable ZIP + `SHA256SUMS.txt`), MIT `LICENSE`, and `.github/workflows/ci.yml` to run unit tests, package portable releases, and publish GitHub Releases on `v*` tags.
 
 ---
 
-## 4. UI/UX Redesign (`unslop` + `design.md`) (`7f7dda7`)
+## 4. UI/UX Redesign (`unslop` + `design.md`) (`b98f551`)
 
 Replaced the prototype default-`egui` look (redundant row separators, uppercase labels, ASCII control glyphs, competing red/neon-green accents) with a cohesive native design system:
 
@@ -96,7 +96,7 @@ Replaced the prototype default-`egui` look (redundant row separators, uppercase 
 
 Performance tuning went through **two empirical profiling and verification passes**.
 
-### Pass 1 — Audio Engine, DSP, FFT & UI Repaint Gating (`9975118`)
+### Pass 1 — Audio Engine, DSP, FFT & UI Repaint Gating (`1c2da1a`)
 
 **Bottlenecks identified during audit:**
 1. **5–30 Hz UI repaints while hidden/minimized**: `backend.rs` called `audio_ctx.request_repaint()` every `200 ms` unconditionally, and `app.rs` never checked `viewport().minimized`, leaving the mini-player rendering at 30 FPS even when minimized.
@@ -125,7 +125,7 @@ Performance tuning went through **two empirical profiling and verification passe
 
 ---
 
-### Pass 2 — Eliminating the Windows `SW_HIDE` 1-Core Spin (`99ec0b5`)
+### Pass 2 — Eliminating the Windows `SW_HIDE` 1-Core Spin (`b9724db`)
 
 **Empirical desktop measurement (`cargo run --release`):**
 Testing in Windows Task Manager after Pass 1 isolated the exact remaining regression:
