@@ -1,0 +1,166 @@
+# `ytfast` Development & Optimization Chronicle
+
+> **Language / Ngôn ngữ:** **English** · [Tiếng Việt](DEVELOPMENT_AND_OPTIMIZATION.vi.md)
+
+This document chronicles the complete engineering evolution of **ytfast** — from the very first MVP commit through workspace architecture, Windows OS integration, audio mastering, UI/UX redesign, and deep CPU/GPU performance optimization.
+
+---
+
+## 1. Initial Design Goals
+
+`ytfast` was built to solve a practical desktop problem: streaming YouTube music on Windows (especially while gaming) **without the RAM, CPU, and GPU overhead of a web browser or Electron/WebView app**.
+
+Core design constraints from day one:
+- **100% Native Rust**: Immediate-mode GUI via `egui` + `eframe` (`glow`), zero WebView/Chromium dependencies.
+- **Bounded Memory**: Stream audio in 256 KiB HTTP Range chunks rather than buffering entire tracks in RAM.
+- **0% GPU & Near-0% CPU in System Tray**: Completely halt UI rendering and FFT computation when hidden, while preserving seamless playback, next-track prefetch, autoplay, and global in-game hotkeys.
+- **Audio Quality & Classic Winamp Feel**: 10-band biquad EQ, lookahead peak limiter to prevent clipping, and a compact Winamp-style mini-player with real-time spectrum/oscilloscope metering.
+
+---
+
+## 2. Workspace Architecture (4 Crates)
+
+```
+ytfast/
+├── crates/
+│   ├── ytfast-core/      # Data models, URL parser, PlayQueue, SQLite LibraryDb, atomic Settings
+│   ├── ytfast-youtube/   # Hybrid InnerTube + yt-dlp resolver, stream expiry cache, SHA-256 updater
+│   ├── ytfast-audio/     # HTTP Range reader, symphonia decoder, resampler, 10-band EQ, limiter, FFT, cpal
+│   └── ytfast-app/       # eframe/egui GUI, theme & vector icons, tokio Backend, Windows Tray/Hotkeys/SMTC
+├── docs/                 # Development & optimization documentation (EN / VI)
+├── scripts/              # Portable Windows ZIP packager + SHA256SUMS.txt
+└── .github/workflows/    # Automated CI & GitHub Release workflow on windows-latest
+```
+
+---
+
+## 3. Development Timeline by Phase
+
+### Phase 1 — Initial MVP (`386196b`)
+Established the 4-crate workspace and end-to-end streaming playback pipeline:
+- **`ytfast-core`**: `Track` model, `PlayQueue` (Repeat Off/All/One, Autoplay deduplication), and YouTube / YouTube Music link parser (`link.rs`).
+- **`ytfast-youtube`**: Hybrid backend combining **InnerTube** (fast search and related-track recommendations) with **`yt-dlp`** (reliable direct M4A/AAC stream URLs with expiry-aware caching in `cache.rs`).
+- **`ytfast-audio`**:
+  - `HttpRangeSource` (`stream.rs`): bounded `256 KiB` seekable HTTP Range reader with HTTP `403` expiry detection for automatic mid-track URL refresh.
+  - `AudioEngine` (`engine.rs`): pure-Rust `symphonia` decoding (M4A/AAC/MP3/Vorbis/PCM), `LinearResampler` for sample-rate conversion, 10-band peaking `EqProcessor` (`eq.rs`), 16-bar `SpectrumTap` FFT (`vis.rs`), and `cpal` output with `100 ms` buffering to survive gaming CPU spikes without crackles.
+- **`ytfast-app`**: Main desktop shell + Winamp-style Mini-Player (`Ctrl+M`), Shade Mode, and Always-on-Top.
+
+### Phase 2 — Local Library & OS Integration (`5b1f279`)
+Added persistent personal library management and zero-Alt+Tab in-game controls:
+- **SQLite Library (`db.rs`)**: Local persistence (`library.db`) for Liked Songs, Recent History, Local Playlists, and saved YouTube playlists.
+- **Atomic Settings (`settings.rs`)**: Crash-safe `settings.json` persistence (`write .tmp -> sync_all -> rename`) with portable mode support via a sibling `ytfast-data/` folder.
+- **Platform Integration (`platform/`)**:
+  - **System Tray (`tray.rs`)**: Programmatically generated 32×32 RGBA tray icon with left-click restore and context menu (`Show`, `Play/Pause`, `Next`, `Prev`, `Mini-Player`, `Quit`).
+  - **SMTC Media Keys (`media_keys.rs`)**: Hardware media keys and Windows System Media Transport Controls overlay via `souvlaki`.
+  - **Global Hotkeys (`hotkeys.rs`)**: Gaming-friendly global bindings (`Ctrl+Alt + Space / ← → / ↑ ↓`) including independent app volume control.
+
+### Phase 3 — Audio Mastering & Winamp Mini-Deck (`7dc8631`)
+Upgraded the DSP chain and mini-player deck:
+- **8 ms Lookahead Peak Limiter (`limiter.rs`)**: Delays output by 8 ms to attenuate gain smoothly *ahead* of EQ-boosted transients crossing the `0.98` ceiling, preventing harsh clipping while leaving quiet passages transparent.
+- **Stereo Balance & Mono Downmix (`eq.rs`)**: Useful when gaming with one earbud; applies even when the 10-band EQ is bypassed.
+- **Custom EQ Presets**: Save, recall, and delete user-defined EQ curves.
+- **Enhanced Visualizer & Drawers (`vis.rs`, `mini_player.rs`)**: Added 64-point **Oscilloscope** mode, falling Winamp peak-hold caps, and inline stackable `EQ` and `PL` (Queue) drawers inside the mini-player.
+
+### Phase 3.5 — Windows Tray Reliability & Live Win32 E2E Tests (`2eeea8d`)
+Fixed real-world Windows tray edge cases (hidden wakeup, clean quit with zero ghost tray icons, Win32 `cbSize` bugs) and added a live Win32 E2E test harness in `crates/ytfast-app/tests/windows_tray_e2e.rs`:
+- Spawns the real `ytfast.exe` binary with an isolated `YTFAST_DATA_DIR`.
+- Drives native Win32 messages (`WM_CLOSE`, `WM_COMMAND`) to verify hiding to tray, restoring, background playback menu controls without stealing focus, toggling Mini-Player mode, and clean exit code `0`.
+
+### Phase 4 — SHA-256 Verified `yt-dlp` Updater & CI/Release (`d25fb26`)
+- **`ytdlp.rs`**: Built-in downloader/updater that fetches official `yt-dlp.exe` releases from GitHub, strictly verifies **SHA-256** against `SHA2-256SUMS` via `ring`, atomically replaces the binary, and hot-swaps live without restarting. Suppresses console flashes via `CREATE_NO_WINDOW` (`0x0800_0000`).
+- **Packaging & CI**: Added `scripts/package-windows.ps1` (portable ZIP + `SHA256SUMS.txt`), MIT `LICENSE`, and `.github/workflows/ci.yml` to run unit tests, package portable releases, and publish GitHub Releases on `v*` tags.
+
+---
+
+## 4. UI/UX Redesign (`unslop` + `design.md`) (`7f7dda7`)
+
+Replaced the prototype default-`egui` look (redundant row separators, uppercase labels, ASCII control glyphs, competing red/neon-green accents) with a cohesive native design system:
+
+### Centralized Theme & Primitives (`crates/ytfast-app/src/ui/theme.rs`)
+- **Unified Graphite-Zinc Ramp**: `BG_DEEP` (`#0C0C0E`), `BG_BASE` (`#111113`), `BG_SURFACE` (`#18181B`), `BG_RAISED` (`#222226`), `BG_HOVER` (`#2C2C31`), 1px hairlines (`#27272A`), a single chrome accent (`ACCENT` `#E5484D`), and off-white primary Play/CTA controls (`#F4F4F5`).
+- **Isolated `theme::led` Submodule**: Confined Winamp phosphor green (`#38D978`) strictly to the recessed mini-player LED screen and visualizer instead of leaking neon green across the main studio chrome.
+- **Typography & System Fonts**: Loads native Windows system fonts (`segoeui.ttf` with full Vietnamese Unicode coverage + `CascadiaMono.ttf`/`consola.ttf` for tabular readouts) at startup — **0 KB binary size overhead**.
+- **Zero-Dependency Vector Icons (`egui::Painter`)**: Replaced all ASCII/Unicode pseudo-icons (`|<`, `||`, `>`, `[]`, `x`, `+`, `*`, `♥`) with 22 crisp `1.5px`-stroke geometric icons, eliminating the `"[]"` symbol collision between *Stop* and *Expand* in the mini-player.
+- **Custom Audio Controls**:
+  - `theme::scrubber`: Sleek 4px rail with hover-animated thumb and local drag-preview state — **fixing the seekbar snap-back bug while dragging**.
+  - `theme::volume_slider`: Matching 4px rail with live percentage tooltip.
+  - `theme::eq_fader`: Center-origin bipolar fader with `0 dB` reference tick, muted bypass state, and **double-click to reset to `0 dB`**.
+- **Full Screen Refactor**:
+  - `sidebar.rs`: `248px` width, full-width `34px` `nav_row` items with aligned icons and right-aligned mono counts, hover-revealed playlist delete icons, auto-sized `TopBottomPanel::bottom` footer (removing hardcoded `footer_h = 112.0`), `status_dot`, and `keycap` badges.
+  - `eq_panel.rs`: Clean header split, active-preset highlighting, grouped custom preset pills with integrated close icon, and `+12 / 0 / -12 dB` scale column.
+  - `mini_player.rs` & `app.rs`: Responsive 3-column player bar with a prominent circular Play/Pause focal button, and separator-free track & queue rows.
+
+---
+
+## 5. CPU & GPU Performance Optimization (From ~8.5% Down to ~0–0.3%)
+
+Performance tuning went through **two empirical profiling and verification passes**.
+
+### Pass 1 — Audio Engine, DSP, FFT & UI Repaint Gating (`9975118`)
+
+**Bottlenecks identified during audit:**
+1. **5–30 Hz UI repaints while hidden/minimized**: `backend.rs` called `audio_ctx.request_repaint()` every `200 ms` unconditionally, and `app.rs` never checked `viewport().minimized`, leaving the mini-player rendering at 30 FPS even when minimized.
+2. **Unconditional FFT on the audio thread**: `engine.rs` ran `spectrum.push_stereo()` ~43–47 times/sec even in main window mode (where no visualizer exists), while hidden, or when `VIS OFF` — recomputing `128 × cos()` for the Hann window on every call.
+3. **83 Hz polling and per-packet heap allocations on the decode thread**:
+   - `thread::sleep(12 ms)` when the ring buffer was full woke the audio thread ~83 times/sec and added up to 12 ms command latency.
+   - `OutputRing::queued_frames()` locked the same `Mutex<VecDeque>` as the real-time `cpal` callback just to check queue length.
+   - Each decoded AAC packet (~47 packets/sec) performed **3 heap allocations** (`SampleBuffer::new`, `to_stereo`, `resampler.process`) ≈ **140 allocations/sec**.
+4. **Redundant EQ & Limiter math**: Enabled-but-flat EQ still ran f32↔f64 conversion and checked all 10 `if filter.active` branches per sample (~960k checks/sec at 48 kHz); `LookaheadLimiter` ran integer modulo `% len` on every stereo frame (48k integer divisions/sec).
+
+**Optimizations implemented:**
+- **Visibility & Visualizer Gating (`Arc<AtomicBool>`)**:
+  - Shared `ui_visible` (`!window_hidden && !minimized`) and `visualizer_active` (`ui_visible && mini_mode && vis != Off && Playing`) across `YtFastApp`, `Backend`, and `AudioEngine`.
+  - While `!ui_visible`: suppressed periodic `AudioEvent::Snapshot` emissions and `request_repaint()` calls (updating a single `Arc<Mutex<PlaybackSnapshot>>` slot for instant fresh state on restore).
+  - Added one-shot `AudioEvent::PrefetchHint` (fires once per track at ≤ 25 s remaining) so next-track prefetching works reliably in the background without 5 Hz UI wakeups.
+  - Capped active mini-player visualizer repaints to **30 FPS (`33 ms`)**; main window uses **~4 FPS (`250 ms`)** snapshots; paused/hidden = **0 FPS**.
+- **Audio Thread Overhaul**:
+  - Gated `spectrum.push_stereo()` behind `visualizer_active` and precomputed the 128-entry Hann window via `OnceLock`.
+  - Tracked `OutputRing` frame count with a lock-free `AtomicUsize`.
+  - Added buffer **hysteresis** (`MAX_QUEUED_FRAMES = 24_000` / `LOW_WATER_FRAMES = 16_000`) and replaced `thread::sleep(12 ms)` with **`cmd_rx.recv_timeout(80 ms)`** — reducing wakeups by **~8–10×** (~6–10 Hz) while delivering **0 ms command latency** (using a `20 ms` window only when the visualizer is actively shown).
+  - Reused persistent scratch buffers (`sample_buf`, `stereo_buf`, `resample_buf`) across packets → **0 steady-state heap allocations/packet**.
+- **DSP & Cargo Profiles**:
+  - `EqProcessor`: compacted active band indices on `update()` and short-circuited flat EQ (`enabled_but_flat_eq_is_exact_passthrough` unit test).
+  - `LookaheadLimiter`: replaced `% len` with branch wrap-around.
+  - `Cargo.toml`: set explicit `opt-level = 3` in `[profile.release]` and `[profile.dev.package.ytfast-audio] opt-level = 2`.
+
+---
+
+### Pass 2 — Eliminating the Windows `SW_HIDE` 1-Core Spin (`99ec0b5`)
+
+**Empirical desktop measurement (`cargo run --release`):**
+Testing in Windows Task Manager after Pass 1 isolated the exact remaining regression:
+- **Window open (playing)**: max **0.0 – 0.5% CPU** (Pass 1 audio/DSP optimizations worked as designed).
+- **Minimized to taskbar (`SW_MINIMIZE`)**: max **0.3% CPU**.
+- **Closed to tray (`ViewportCommand::Visible(false)` / `SW_HIDE`)**: **~8.5% CPU** (1 full logical CPU core pinned even when idle!).
+
+**Root Cause Analysis:**
+Adding direct Win32 `GetProcessTimes` + `GetThreadTimes` instrumentation to `windows_tray_e2e.rs` proved:
+1. `YtFastApp::update()` was called **0 times** during the 1.5 s hidden idle window, yet `main_tid` (`eframe`/`winit`) burned **1,375 ms CPU / 1,500 ms wall time** (nearly 100% of one core).
+2. Calling `ViewportCommand::Visible(false)` (`ShowWindow(hwnd, SW_HIDE)`) fires `Focused(false)` / `CursorLeft`, causing `eframe 0.31` to schedule `repaint_when <= now` and call `winit::Window::request_redraw()` (`RedrawWindow(..., RDW_INTERNALPAINT)`).
+3. On Windows, **the OS never synthesizes `WM_PAINT` for a `SW_HIDE` window**, so `WindowEvent::RedrawRequested` never fires, `eframe` never clears its pending redraw, and `winit::about_to_wait` busy-loops on `ControlFlow::WaitUntil(past)` indefinitely.
+
+**Permanent Fix: `SW_MINIMIZE` + COM `ITaskbarList`**
+Removed `ViewportCommand::Visible(false)` / `SW_HIDE` completely from the close-to-tray path:
+1. **Hide to tray (`hide_to_tray_native` in `platform/mod.rs`)**:
+   - Minimizes the HWND (`ShowWindow(hwnd, SW_MINIMIZE)` + `ViewportCommand::Minimized(true)`) so `eframe`/`winit` enters its native **0–0.3% CPU / 0% GPU** idle state.
+   - Removes the taskbar button via direct COM **`ITaskbarList::DeleteTab(hwnd)`** (`ole32::CoCreateInstance` with `CLSID_TaskbarList`, zero extra crates) — avoiding `WS_EX_TOOLWINDOW` and its classic bottom-left minimized titlebar stub.
+2. **Restore from tray (`restore_from_tray_native`)**:
+   - Restores the taskbar button via **`ITaskbarList::AddTab(hwnd)`**, then calls `ShowWindow(hwnd, SW_RESTORE)` + `SetForegroundWindow(hwnd)` + `ViewportCommand::Minimized(false)` + `ViewportCommand::Focus`.
+3. **Minimized wakeup (`wake_ui`)**:
+   - Checks `IsIconic(hwnd)` and posts a single explicit `WM_PAINT` when minimized so tray menu actions, global hotkeys, and background autoplay execute cleanly in 1 frame without stealing focus.
+4. **Automated CPU Regression Guard**:
+   - Added `hidden_tray_window_does_not_spin_cpu` in `crates/ytfast-app/tests/windows_tray_e2e.rs`, asserting low process and `main_tid` CPU time both after closing to tray and after a hidden tray wake.
+
+---
+
+## 6. Before vs. After Summary
+
+| Metric / State | Before Optimization | After Optimization |
+| --- | --- | --- |
+| Window open & playing (release) | ~5–7% CPU | **0.0 – 0.5% CPU** |
+| Minimized to taskbar | ~5–7% CPU (UI/FFT still active) | **0.0 – 0.3% CPU / 0% GPU** |
+| Closed to System Tray (idle / playing) | **~8.5% CPU** (`1,375 ms / 1,500 ms` 1-core spin) | **`0 ms` main-thread CPU / `0.0 – 0.3%` total CPU, 0% GPU** |
+| Audio decode thread wakeup rate | ~83 Hz (`sleep(12 ms)`) | **~6–10 Hz** (`recv_timeout` + hysteresis) |
+| Audio decode heap allocations | 3 allocs/packet (~140/sec) | **0 allocs/packet** |
+| FFT overhead outside active Mini Visualizer | ~47 FFT/sec + `128×cos()` per packet | **0% (fully bypassed)** |
+| Automated test coverage | 16 unit tests | **18 unit tests + 3 live Win32 E2E tests (including CPU spin guard)** |

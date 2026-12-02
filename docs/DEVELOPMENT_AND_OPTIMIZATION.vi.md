@@ -1,5 +1,7 @@
 # Lịch Sử Phát Triển & Tối Ưu Hóa `ytfast`
 
+> **Ngôn ngữ / Language:** **Tiếng Việt** · [English](DEVELOPMENT_AND_OPTIMIZATION.en.md)
+
 Tài liệu này ghi chép toàn bộ quá trình xây dựng, kiến trúc, tái thiết kế giao diện (UI/UX), tối ưu hiệu năng CPU/GPU/RAM và xử lý các lỗi đặc thù trên Windows của **ytfast** — từ những dòng code MVP đầu tiên cho tới phiên bản tối ưu hiện tại.
 
 ---
@@ -25,6 +27,7 @@ ytfast/
 │   ├── ytfast-youtube/   # Hybrid InnerTube + yt-dlp resolver, stream expiry cache, SHA-256 updater
 │   ├── ytfast-audio/     # HTTP Range reader, symphonia decoder, resampler, 10-band EQ, limiter, FFT, cpal
 │   └── ytfast-app/       # eframe/egui GUI, theme & vector icons, tokio Backend, Windows Tray/Hotkeys/SMTC
+├── docs/                 # Tài liệu phát triển & tối ưu (VI / EN)
 ├── scripts/              # Đóng gói bản portable Windows ZIP + SHA256SUMS.txt
 └── .github/workflows/    # CI & GitHub Release tự động trên windows-latest
 ```
@@ -122,7 +125,7 @@ Từ bản MVP dùng widget `egui` mặc định (nhiều border thừa, chữ i
 
 ---
 
-### Vòng 2 — Điều Tra & Triệt Tiêu Lỗi Spin 1 Core Của `SW_HIDE` Trên Windows (Commit Hiện Tại)
+### Vòng 2 — Điều Tra & Triệt Tiêu Lỗi Spin 1 Core Của `SW_HIDE` Trên Windows (`99ec0b5`)
 
 **Phát hiện thực nghiệm trên Windows desktop (`cargo run --release`):**
 Sau Vòng 1, đo thực tế trong Task Manager cho thấy một sự tương phản cực kỳ rõ ràng:
