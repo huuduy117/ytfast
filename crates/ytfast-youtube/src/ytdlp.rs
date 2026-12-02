@@ -1,7 +1,12 @@
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, anyhow, bail};
+use reqwest::Client;
+use ring::digest::{SHA256, digest};
 use serde_json::Value;
 use tokio::process::Command;
 use ytfast_core::Track;
@@ -10,31 +15,119 @@ use crate::cache::{ResolvedStream, now_unix_secs, parse_expire_unix};
 
 /// Prefer M4A/AAC (itag 140) so symphonia decodes 100% pure Rust without C/Opus deps.
 const AUDIO_FORMAT_SELECTOR: &str = "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio";
+const YTDLP_RELEASES_BASE: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum YtDlpStatus {
+    Checking,
+    Installed {
+        version: String,
+        managed: bool,
+    },
+    Missing,
+    Updating,
+}
 
 #[derive(Clone, Debug)]
 pub struct YtDlp {
-    binary: PathBuf,
+    binary: Arc<RwLock<PathBuf>>,
+    managed_path: Option<PathBuf>,
 }
 
 impl YtDlp {
-    pub fn new(custom_path: Option<PathBuf>) -> Self {
+    /// Prefers a managed binary inside `<data_dir>/bin/` when present, else falls back to `PATH`.
+    pub fn new(data_dir: Option<&Path>) -> Self {
+        let managed_path = data_dir.map(managed_binary_path);
+        let initial = match &managed_path {
+            Some(path) if path.is_file() => path.clone(),
+            _ => PathBuf::from(default_bin_name()),
+        };
         Self {
-            binary: custom_path.unwrap_or_else(|| PathBuf::from("yt-dlp")),
+            binary: Arc::new(RwLock::new(initial)),
+            managed_path,
         }
     }
 
+    fn current_binary(&self) -> PathBuf {
+        self.binary
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| PathBuf::from(default_bin_name()))
+    }
+
+    fn is_using_managed(&self) -> bool {
+        let current = self.current_binary();
+        self.managed_path.as_ref().is_some_and(|m| m == &current)
+    }
+
     fn command(&self) -> Command {
-        let mut cmd = Command::new(&self.binary);
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        // Prevent a console window from flashing over fullscreen games on Windows.
-        #[cfg(target_os = "windows")]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
+        command_for(&self.current_binary())
+    }
+
+    pub async fn check_status(&self) -> YtDlpStatus {
+        let bin = self.current_binary();
+        match query_version(&bin).await {
+            Some(version) => YtDlpStatus::Installed {
+                version,
+                managed: self.is_using_managed(),
+            },
+            None => YtDlpStatus::Missing,
         }
-        cmd
+    }
+
+    /// Downloads the official `yt-dlp` release binary from GitHub, verifies its SHA-256
+    /// against `SHA2-256SUMS`, atomically replaces the managed copy, and activates it live.
+    pub async fn download_or_update(&self, http: &Client) -> Result<YtDlpStatus> {
+        let target = self
+            .managed_path
+            .clone()
+            .ok_or_else(|| anyhow!("No data directory configured for managed yt-dlp"))?;
+        let asset = release_asset_name();
+
+        let sums_url = format!("{YTDLP_RELEASES_BASE}/SHA2-256SUMS");
+        let sums_text = http
+            .get(&sums_url)
+            .send()
+            .await
+            .context("Failed to download yt-dlp SHA2-256SUMS")?
+            .error_for_status()
+            .context("GitHub returned an error for yt-dlp SHA2-256SUMS")?
+            .text()
+            .await?;
+
+        let expected_hash = parse_sha256sums(&sums_text, asset)
+            .ok_or_else(|| anyhow!("No SHA-256 checksum found for {asset} in SHA2-256SUMS"))?;
+
+        let bin_url = format!("{YTDLP_RELEASES_BASE}/{asset}");
+        let bytes = http
+            .get(&bin_url)
+            .send()
+            .await
+            .with_context(|| format!("Failed to download {asset}"))?
+            .error_for_status()
+            .with_context(|| format!("GitHub returned an error downloading {asset}"))?
+            .bytes()
+            .await?;
+
+        verify_sha256(&bytes, &expected_hash)?;
+
+        let write_target = target.clone();
+        tokio::task::spawn_blocking(move || write_verified_binary(&write_target, &bytes))
+            .await
+            .context("yt-dlp write task panicked")??;
+
+        let version = query_version(&target)
+            .await
+            .ok_or_else(|| anyhow!("Downloaded yt-dlp binary did not respond to --version"))?;
+
+        if let Ok(mut guard) = self.binary.write() {
+            *guard = target;
+        }
+
+        Ok(YtDlpStatus::Installed {
+            version,
+            managed: true,
+        })
     }
 
     pub async fn resolve_audio(&self, video_id: &str) -> Result<ResolvedStream> {
@@ -53,8 +146,8 @@ impl YtDlp {
             .await
             .with_context(|| {
                 format!(
-                    "Failed to run {:?}. Ensure yt-dlp is installed and in PATH.",
-                    self.binary
+                    "Failed to run {:?}. Click 'Download yt-dlp' or install yt-dlp in PATH.",
+                    self.current_binary()
                 )
             })?;
 
@@ -93,7 +186,10 @@ impl YtDlp {
                 .and_then(Value::as_str)
                 .unwrap_or("Unknown")
                 .to_owned(),
-            duration_secs: json.get("duration").and_then(Value::as_f64).map(|d| d as u64),
+            duration_secs: json
+                .get("duration")
+                .and_then(Value::as_f64)
+                .map(|d| d as u64),
             thumbnail_url: json
                 .get("thumbnail")
                 .and_then(Value::as_str)
@@ -150,6 +246,109 @@ impl YtDlp {
     }
 }
 
+fn default_bin_name() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "yt-dlp.exe"
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "yt-dlp"
+    }
+}
+
+fn release_asset_name() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "yt-dlp.exe"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "yt-dlp_macos"
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        "yt-dlp"
+    }
+}
+
+pub fn managed_binary_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("bin").join(default_bin_name())
+}
+
+fn command_for(binary: &Path) -> Command {
+    let mut cmd = Command::new(binary);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Prevent a console window from flashing over fullscreen games on Windows.
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+async fn query_version(binary: &Path) -> Option<String> {
+    let out = command_for(binary).arg("--version").output().await.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let version = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!version.is_empty()).then_some(version)
+}
+
+fn write_verified_binary(target: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = target.with_extension("tmp");
+    {
+        let mut file = File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+    }
+    fs::rename(&tmp, target)?;
+    Ok(())
+}
+
+pub(crate) fn parse_sha256sums(sums: &str, asset_name: &str) -> Option<String> {
+    for line in sums.lines() {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?;
+        let normalized = name.trim_start_matches('*').trim_start_matches("./");
+        if normalized == asset_name
+            && hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+pub(crate) fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<()> {
+    let actual = digest(&SHA256, bytes);
+    let mut actual_hex = String::with_capacity(64);
+    for b in actual.as_ref() {
+        use std::fmt::Write;
+        let _ = write!(&mut actual_hex, "{b:02x}");
+    }
+    if actual_hex != expected_hex.to_ascii_lowercase() {
+        bail!(
+            "SHA-256 checksum mismatch for yt-dlp (expected {expected_hex}, got {actual_hex})"
+        );
+    }
+    Ok(())
+}
+
 fn parse_flat_entries(json: &Value) -> Vec<Track> {
     let Some(entries) = json.get("entries").and_then(Value::as_array) else {
         return Vec::new();
@@ -192,4 +391,25 @@ fn parse_flat_entries(json: &Value) -> Vec<Track> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_sha256sums_and_rejects_tampered_bytes() {
+        let sums = "\
+b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9  yt-dlp.exe\n\
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  yt-dlp\n";
+
+        let expected = parse_sha256sums(sums, "yt-dlp.exe").unwrap();
+        assert_eq!(
+            expected,
+            "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+        );
+        assert!(verify_sha256(b"hello world", &expected).is_ok());
+        assert!(verify_sha256(b"tampered!", &expected).is_err());
+        assert!(parse_sha256sums(sums, "nonexistent.bin").is_none());
+    }
 }

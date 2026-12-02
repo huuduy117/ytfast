@@ -1,7 +1,8 @@
 use egui::{Key, RichText, ScrollArea, Ui};
 use ytfast_core::LibrarySnapshot;
+use ytfast_youtube::YtDlpStatus;
 
-use crate::ui::{ACCENT, ActiveView, TEXT_MUTED, UiAction};
+use crate::ui::{ACCENT, ActiveView, TEXT_MUTED, UiAction, WINAMP_GREEN};
 
 #[allow(clippy::too_many_arguments)]
 pub fn draw(
@@ -10,6 +11,7 @@ pub fn draw(
     library: &LibrarySnapshot,
     new_playlist_name: &mut String,
     close_to_tray: bool,
+    ytdlp_status: &YtDlpStatus,
     actions: &mut Vec<UiAction>,
 ) {
     ui.add_space(6.0);
@@ -60,7 +62,7 @@ pub fn draw(
 
     ui.add_space(6.0);
 
-    let footer_h = 84.0;
+    let footer_h = 112.0;
     let scroll_h = (ui.available_height() - footer_h).max(60.0);
     ScrollArea::vertical()
         .id_salt("playlists_scroll")
@@ -95,6 +97,48 @@ pub fn draw(
         });
 
     ui.separator();
+    ui.horizontal(|ui| match ytdlp_status {
+        YtDlpStatus::Checking => {
+            ui.label(RichText::new("yt-dlp: checking...").size(10.5).color(TEXT_MUTED));
+        }
+        YtDlpStatus::Updating => {
+            ui.spinner();
+            ui.label(
+                RichText::new("Updating yt-dlp...")
+                    .size(10.5)
+                    .color(WINAMP_GREEN),
+            );
+        }
+        YtDlpStatus::Missing => {
+            ui.label(RichText::new("yt-dlp missing").size(10.5).color(ACCENT));
+            if ui
+                .small_button("Download")
+                .on_hover_text("Download official yt-dlp from GitHub with SHA-256 verification")
+                .clicked()
+            {
+                actions.push(UiAction::UpdateYtDlp);
+            }
+        }
+        YtDlpStatus::Installed { version, managed } => {
+            let tag = if *managed { "managed" } else { "PATH" };
+            ui.label(
+                RichText::new(format!("yt-dlp {version}"))
+                    .size(10.5)
+                    .color(TEXT_MUTED),
+            )
+            .on_hover_text(format!("Source: {tag}"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("Update")
+                    .on_hover_text("Download latest official yt-dlp (SHA-256 verified)")
+                    .clicked()
+                {
+                    actions.push(UiAction::UpdateYtDlp);
+                }
+            });
+        }
+    });
+
     let mut tray = close_to_tray;
     if ui
         .checkbox(&mut tray, "Close to Tray (0% GPU)")

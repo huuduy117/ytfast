@@ -5,7 +5,7 @@ use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{info, warn};
 use ytfast_audio::{AudioCommand, AudioEngine, AudioEvent, SpectrumTap};
 use ytfast_core::{AppDirs, LibraryDb, LibrarySnapshot, Settings, Track, YouTubeLink};
-use ytfast_youtube::YouTubeService;
+use ytfast_youtube::{YouTubeService, YtDlpStatus};
 
 use crate::platform::wake_ui;
 
@@ -44,6 +44,7 @@ pub enum BackendCommand {
         playlist_id: i64,
         index: usize,
     },
+    UpdateYtDlp,
 }
 
 pub enum BackendEvent {
@@ -69,6 +70,7 @@ pub enum BackendEvent {
         playlist_id: i64,
         tracks: Vec<Track>,
     },
+    YtDlpStatus(YtDlpStatus),
     Audio(AudioEvent),
     Error(String),
 }
@@ -96,9 +98,21 @@ impl Backend {
             .thread_name("ytfast-net")
             .build()?;
 
-        let yt = YouTubeService::new()?;
+        let yt = YouTubeService::new(Some(&dirs.data_dir))?;
         let (event_tx, event_rx) = mpsc::channel();
         let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<BackendCommand>();
+
+        // Check yt-dlp availability asynchronously on startup without blocking UI.
+        {
+            let yt = yt.clone();
+            let tx = event_tx.clone();
+            let ctx = ctx.clone();
+            runtime.spawn(async move {
+                let status = yt.ytdlp_status().await;
+                let _ = tx.send(BackendEvent::YtDlpStatus(status));
+                ctx.request_repaint();
+            });
+        }
 
         let audio_event_tx = event_tx.clone();
         let audio_ctx = ctx.clone();
@@ -267,6 +281,28 @@ impl Backend {
                                 }
                                 ctx.request_repaint();
                             }
+                        });
+                    }
+                    BackendCommand::UpdateYtDlp => {
+                        let yt = yt.clone();
+                        let tx = event_tx.clone();
+                        let ctx = ctx.clone();
+                        let _ = tx.send(BackendEvent::YtDlpStatus(YtDlpStatus::Updating));
+                        ctx.request_repaint();
+                        tokio::spawn(async move {
+                            match yt.update_ytdlp().await {
+                                Ok(status) => {
+                                    let _ = tx.send(BackendEvent::YtDlpStatus(status));
+                                }
+                                Err(e) => {
+                                    let fallback = yt.ytdlp_status().await;
+                                    let _ = tx.send(BackendEvent::YtDlpStatus(fallback));
+                                    let _ = tx.send(BackendEvent::Error(format!(
+                                        "yt-dlp update failed: {e}"
+                                    )));
+                                }
+                            }
+                            ctx.request_repaint();
                         });
                     }
                     BackendCommand::Search(query) => {

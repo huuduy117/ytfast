@@ -74,4 +74,5 @@ pub enum UiAction {
     ToggleMiniPl,
     ToggleShadeMode,
     ToggleAlwaysOnTop,
+    UpdateYtDlp,
 }

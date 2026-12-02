@@ -12,17 +12,22 @@ Lightweight native YouTube music streamer built in Rust with `egui`, designed fo
 - **Hybrid YouTube backend** — fast search and autoplay recommendations via InnerTube, reliable M4A/AAC audio resolution via `yt-dlp` with URL expiry caching and next-track prefetch.
 - **Pure-Rust audio & DSP pipeline** — bounded 256 KiB HTTP Range streaming, `symphonia` M4A/AAC decoding, 10-band Winamp biquad EQ with stereo balance, mono downmix, custom saved presets, 8ms lookahead limiter, post-EQ peak-hold spectrum + oscilloscope tap, and `cpal` 100ms output buffering.
 - **Local Library & Atomic Settings** — SQLite (`library.db`) for Liked Songs, Local Playlists, saved YouTube playlists, and Play History; atomic `settings.json` persistence (supports portable `ytfast-data` folder).
+- **Built-in `yt-dlp` downloader & updater** — downloads official `yt-dlp` releases from GitHub with strict SHA-256 verification against `SHA2-256SUMS` and hot-swaps without restarting.
 - **Winamp-style Mini-Player (`Ctrl+M`)** — Shade mode (with live mini visualizer), Always-on-Top, click-to-cycle Spectrum / Oscilloscope / Off, and inline stackable `EQ` and `PL` (Queue) drawers.
 
 ## Prerequisites
 
 - Rust toolchain (`cargo` / `rustc`, Edition 2024)
-- `yt-dlp` available in `PATH`
+- `yt-dlp` in `PATH` (or click **Download yt-dlp** inside the app)
 
-## Run
+## Run & Package
 
-```sh
+```powershell
+# Run optimized release build
 cargo run --release
+
+# Package portable Windows ZIP + SHA256SUMS.txt into dist/
+.\scripts\package-windows.ps1
 ```
 
 ## License

@@ -6,6 +6,7 @@ use ytfast_core::{
     CustomEqPreset, LibrarySnapshot, PlayQueue, PlaybackPhase, PlaybackSnapshot, Settings, Track,
     VisualizerMode, model::format_time, parse_youtube_link,
 };
+use ytfast_youtube::YtDlpStatus;
 
 use crate::backend::{Backend, BackendCommand, BackendEvent};
 use crate::platform::{PlatformEvent, PlatformHost, show_window_native};
@@ -30,6 +31,7 @@ pub struct YtFastApp {
     active_local_playlist_tracks: Vec<Track>,
     loading_search: bool,
     status_notice: Option<String>,
+    ytdlp_status: YtDlpStatus,
     generation: u64,
     prefetched_id: Option<String>,
     autoplay_seeded_for: Option<String>,
@@ -78,6 +80,7 @@ impl YtFastApp {
             active_local_playlist_tracks: Vec::new(),
             loading_search: false,
             status_notice: None,
+            ytdlp_status: YtDlpStatus::Checking,
             generation: 0,
             prefetched_id: None,
             autoplay_seeded_for: None,
@@ -207,6 +210,15 @@ impl YtFastApp {
                     if self.active_view == ActiveView::LocalPlaylist(playlist_id) {
                         self.active_local_playlist_tracks = tracks;
                     }
+                }
+                BackendEvent::YtDlpStatus(status) => {
+                    if matches!(status, YtDlpStatus::Installed { managed: true, .. })
+                        && matches!(self.ytdlp_status, YtDlpStatus::Updating)
+                    {
+                        self.status_notice =
+                            Some("yt-dlp downloaded and SHA-256 verified.".to_owned());
+                    }
+                    self.ytdlp_status = status;
                 }
                 BackendEvent::Audio(audio_ev) => match audio_ev {
                     AudioEvent::Snapshot(snap) => {
@@ -534,6 +546,12 @@ impl YtFastApp {
                     self.persist_settings();
                     self.sync_window_chrome(ctx);
                 }
+                UiAction::UpdateYtDlp => {
+                    if !matches!(self.ytdlp_status, YtDlpStatus::Updating) {
+                        self.status_notice = None;
+                        self.backend.send(BackendCommand::UpdateYtDlp);
+                    }
+                }
             }
         }
         self.platform.sync_media(self.queue.current(), &self.snapshot);
@@ -614,6 +632,18 @@ impl YtFastApp {
                         actions.push(UiAction::ToggleMiniMode);
                     }
                 });
+                if matches!(self.ytdlp_status, YtDlpStatus::Missing) {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("yt-dlp is required to resolve YouTube audio streams.")
+                                .color(Color32::from_rgb(255, 190, 120)),
+                        );
+                        if ui.small_button("Download yt-dlp (SHA-256 verified)").clicked() {
+                            actions.push(UiAction::UpdateYtDlp);
+                        }
+                    });
+                }
                 if let Some(err) = &self.status_notice {
                     ui.add_space(4.0);
                     ui.label(RichText::new(err).color(Color32::from_rgb(255, 160, 120)));
@@ -771,6 +801,7 @@ impl YtFastApp {
                     &self.library,
                     &mut self.new_playlist_name,
                     self.settings.close_to_tray,
+                    &self.ytdlp_status,
                     actions,
                 );
             });
