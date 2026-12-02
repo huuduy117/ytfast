@@ -42,6 +42,32 @@ impl PlayQueue {
         self.upcoming.front()
     }
 
+    pub fn peek_upcoming(&self, count: usize) -> Vec<&Track> {
+        if count == 0 {
+            return Vec::new();
+        }
+        if self.repeat == RepeatMode::One {
+            return self.current.iter().collect();
+        }
+        let mut out: Vec<&Track> = Vec::with_capacity(count);
+        for track in &self.upcoming {
+            if out.len() >= count {
+                break;
+            }
+            if !out.iter().any(|t| t.id == track.id) {
+                out.push(track);
+            }
+        }
+        if self.repeat == RepeatMode::All
+            && out.len() < count
+            && let Some(curr) = &self.current
+            && !out.iter().any(|t| t.id == curr.id)
+        {
+            out.push(curr);
+        }
+        out
+    }
+
     pub fn play_now(&mut self, track: Track) -> Track {
         if let Some(prev) = self.current.replace(track.clone()) {
             self.push_history(prev);
@@ -180,5 +206,45 @@ mod tests {
         let added = q.append_autoplay_tracks(vec![track("a"), track("b"), track("c")]);
         assert_eq!(added, 1);
         assert_eq!(q.upcoming().len(), 2);
+    }
+
+    #[test]
+    fn peek_upcoming_handles_dedup_and_repeat_modes() {
+        let mut q = PlayQueue::default();
+        assert!(q.peek_upcoming(2).is_empty());
+        assert!(q.peek_upcoming(0).is_empty());
+
+        q.play_now(track("a"));
+        q.enqueue(track("b"));
+        q.enqueue(track("b"));
+        q.enqueue(track("c"));
+
+        let ids: Vec<&str> = q
+            .peek_upcoming(2)
+            .into_iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["b", "c"]);
+
+        q.repeat = RepeatMode::One;
+        let ids_one: Vec<&str> = q
+            .peek_upcoming(2)
+            .into_iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(ids_one, vec!["a"]);
+
+        let mut q_all = PlayQueue {
+            repeat: RepeatMode::All,
+            ..Default::default()
+        };
+        q_all.play_now(track("a"));
+        q_all.enqueue(track("b"));
+        let ids_all: Vec<&str> = q_all
+            .peek_upcoming(2)
+            .into_iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(ids_all, vec!["b", "a"]);
     }
 }

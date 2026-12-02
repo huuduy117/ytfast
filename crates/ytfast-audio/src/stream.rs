@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use reqwest::blocking::Client;
-use reqwest::header::{CONTENT_RANGE, RANGE};
+use reqwest::header::{CONTENT_RANGE, RANGE, USER_AGENT};
 use symphonia::core::io::MediaSource;
 
 /// Fetch audio in 256 KiB HTTP Range chunks so playback stays under ~512 KiB RAM.
@@ -14,6 +14,7 @@ const MAX_RETRIES: usize = 2;
 pub struct HttpRangeSource {
     client: Client,
     url: String,
+    user_agent: Option<String>,
     pos: u64,
     total_len: Option<u64>,
     chunk_start: u64,
@@ -27,12 +28,14 @@ impl HttpRangeSource {
         client: Client,
         url: String,
         known_len: Option<u64>,
+        user_agent: Option<String>,
         cancel: Arc<AtomicBool>,
         forbidden: Arc<AtomicBool>,
     ) -> io::Result<Self> {
         let mut src = Self {
             client,
             url,
+            user_agent,
             pos: 0,
             total_len: known_len,
             chunk_start: 0,
@@ -68,12 +71,11 @@ impl HttpRangeSource {
             if self.cancel.load(Ordering::Relaxed) {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "playback cancelled"));
             }
-            match self
-                .client
-                .get(&self.url)
-                .header(RANGE, &range_header)
-                .send()
-            {
+            let mut req = self.client.get(&self.url).header(RANGE, &range_header);
+            if let Some(ua) = &self.user_agent {
+                req = req.header(USER_AGENT, ua);
+            }
+            match req.send() {
                 Ok(resp) => {
                     let status = resp.status();
                     if status.as_u16() == 403 {

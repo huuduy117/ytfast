@@ -1,14 +1,17 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc as tokio_mpsc;
+use tokio::sync::{Semaphore, mpsc as tokio_mpsc};
+use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use ytfast_audio::{AudioCommand, AudioEngine, AudioEvent, SpectrumTap};
 use ytfast_core::{
-    AppDirs, LibraryDb, LibrarySnapshot, PlaybackSnapshot, Settings, Track, YouTubeLink,
+    AppDirs, CachedStreamRow, LibraryDb, LibrarySnapshot, PlaybackSnapshot, Settings, Track,
+    YouTubeLink,
 };
-use ytfast_youtube::{YouTubeService, YtDlpStatus};
+use ytfast_youtube::{EXPIRY_MARGIN_SECS, ResolvedStream, YouTubeService, YtDlpStatus, now_unix_secs};
 
 use crate::platform::wake_ui;
 
@@ -19,6 +22,33 @@ fn repaint_if_visible(ctx: &egui::Context, ui_visible: &AtomicBool) {
     if ui_visible.load(Ordering::Relaxed) {
         ctx.request_repaint();
     }
+}
+
+fn persist_cached_stream(db: &Arc<Mutex<LibraryDb>>, stream: &ResolvedStream) {
+    let db = db.clone();
+    let row = CachedStreamRow {
+        track: stream.track.clone(),
+        url: stream.url.clone(),
+        content_length: stream.content_length,
+        user_agent: stream.user_agent.clone(),
+        expires_at_unix: stream.expires_at_unix,
+    };
+    tokio::task::spawn_blocking(move || {
+        if let Ok(guard) = db.lock()
+            && let Err(e) = guard.put_cached_stream(&row)
+        {
+            warn!("Failed to persist cached stream: {e}");
+        }
+    });
+}
+
+fn delete_cached_stream(db: &Arc<Mutex<LibraryDb>>, video_id: String) {
+    let db = db.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Ok(guard) = db.lock() {
+            let _ = guard.delete_cached_stream(&video_id);
+        }
+    });
 }
 
 pub enum BackendCommand {
@@ -33,7 +63,7 @@ pub enum BackendCommand {
         start_secs: Option<f64>,
         force_refresh: bool,
     },
-    Prefetch(String),
+    PrefetchBatch(Vec<String>),
     FetchRelated(String),
     Audio(AudioCommand),
     SaveSettings(Settings),
@@ -111,6 +141,18 @@ impl Backend {
             .build()?;
 
         let yt = YouTubeService::new(Some(&dirs.data_dir))?;
+        if let Ok(guard) = db.lock() {
+            let min_exp = now_unix_secs() + EXPIRY_MARGIN_SECS;
+            if let Ok(rows) = guard.load_fresh_streams(min_exp, 256) {
+                yt.seed_cache(rows.into_iter().map(|r| ResolvedStream {
+                    track: r.track,
+                    url: r.url,
+                    content_length: r.content_length,
+                    user_agent: r.user_agent,
+                    expires_at_unix: r.expires_at_unix,
+                }));
+            }
+        }
         let (event_tx, event_rx) = mpsc::channel();
         let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<BackendCommand>();
 
@@ -153,10 +195,15 @@ impl Backend {
         let audio_for_handle = audio.clone();
         let router_ui_visible = ui_visible.clone();
 
-        let latest_play_gen = Arc::new(Mutex::new(0u64));
+        let latest_play_gen = Arc::new(AtomicU64::new(0));
         let settings_path = Arc::new(dirs.settings_path());
+        let prefetch_sem = Arc::new(Semaphore::new(2));
 
         runtime.spawn(async move {
+            let mut active_play_task: Option<JoinHandle<()>> = None;
+            let mut active_play_video_id: Option<String> = None;
+            let mut active_prefetch_tasks: HashMap<String, JoinHandle<()>> = HashMap::new();
+
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
                     BackendCommand::Audio(audio_cmd) => {
@@ -352,16 +399,23 @@ impl Backend {
                         });
                     }
                     BackendCommand::OpenLink { generation, link } => {
+                        latest_play_gen.store(generation, Ordering::Release);
+                        if let Some(prev) = active_play_task.take() {
+                            prev.abort();
+                        }
+                        active_play_video_id = match &link {
+                            YouTubeLink::Video { video_id, .. } => Some(video_id.clone()),
+                            YouTubeLink::Playlist { .. } => None,
+                        };
+
                         let yt = yt.clone();
+                        let db = db.clone();
                         let tx = event_tx.clone();
                         let ctx = ctx.clone();
                         let vis = router_ui_visible.clone();
                         let audio = audio.clone();
                         let latest_gen = latest_play_gen.clone();
-                        if let Ok(mut g) = latest_gen.lock() {
-                            *g = generation;
-                        }
-                        tokio::spawn(async move {
+                        active_play_task = Some(tokio::spawn(async move {
                             match link {
                                 YouTubeLink::Playlist { playlist_id } => {
                                     let source_url = format!(
@@ -369,27 +423,32 @@ impl Backend {
                                     );
                                     match yt.fetch_playlist(&playlist_id).await {
                                         Ok((title, tracks)) => {
-                                            let _ = tx.send(BackendEvent::PlaylistLoaded {
-                                                title,
-                                                source_url,
-                                                tracks,
-                                            });
+                                            if latest_gen.load(Ordering::Acquire) == generation {
+                                                let _ = tx.send(BackendEvent::PlaylistLoaded {
+                                                    title,
+                                                    source_url,
+                                                    tracks,
+                                                });
+                                                repaint_if_visible(&ctx, &vis);
+                                            }
                                         }
                                         Err(e) => {
-                                            let _ = tx.send(BackendEvent::Error(format!(
-                                                "Playlist load failed: {e}"
-                                            )));
+                                            if latest_gen.load(Ordering::Acquire) == generation {
+                                                let _ = tx.send(BackendEvent::Error(format!(
+                                                    "Playlist load failed: {e}"
+                                                )));
+                                                repaint_if_visible(&ctx, &vis);
+                                            }
                                         }
                                     }
                                 }
                                 YouTubeLink::Video { video_id, .. } => {
-                                    match yt.resolve_audio_stream(&video_id).await {
-                                        Ok(resolved) => {
-                                            let is_current = latest_gen
-                                                .lock()
-                                                .map(|g| *g == generation)
-                                                .unwrap_or(false);
-                                            if is_current {
+                                    match yt.resolve_audio_stream_opts(&video_id, false).await {
+                                        Ok((resolved, fresh)) => {
+                                            if fresh {
+                                                persist_cached_stream(&db, &resolved);
+                                            }
+                                            if latest_gen.load(Ordering::Acquire) == generation {
                                                 let _ = tx.send(BackendEvent::TrackMetadata {
                                                     generation,
                                                     track: resolved.track.clone(),
@@ -399,20 +458,24 @@ impl Backend {
                                                     video_id: resolved.track.id,
                                                     url: resolved.url,
                                                     content_length: resolved.content_length,
+                                                    user_agent: resolved.user_agent,
                                                     start_secs: None,
                                                 });
+                                                wake_ui(&ctx, main_hwnd);
                                             }
                                         }
                                         Err(e) => {
-                                            let _ = tx.send(BackendEvent::Error(format!(
-                                                "Failed to open video: {e}"
-                                            )));
+                                            if latest_gen.load(Ordering::Acquire) == generation {
+                                                let _ = tx.send(BackendEvent::Error(format!(
+                                                    "Failed to open video: {e}"
+                                                )));
+                                                wake_ui(&ctx, main_hwnd);
+                                            }
                                         }
                                     }
                                 }
                             }
-                            repaint_if_visible(&ctx, &vis);
-                        });
+                        }));
                     }
                     BackendCommand::PlayTrack {
                         generation,
@@ -420,25 +483,29 @@ impl Backend {
                         start_secs,
                         force_refresh,
                     } => {
+                        latest_play_gen.store(generation, Ordering::Release);
+                        if let Some(prev) = active_play_task.take() {
+                            prev.abort();
+                        }
+                        active_play_video_id = Some(track.id.clone());
+
                         let yt = yt.clone();
+                        let db = db.clone();
                         let tx = event_tx.clone();
                         let ctx = ctx.clone();
                         let audio = audio.clone();
                         let latest_gen = latest_play_gen.clone();
-                        if let Ok(mut g) = latest_gen.lock() {
-                            *g = generation;
-                        }
-                        tokio::spawn(async move {
+                        active_play_task = Some(tokio::spawn(async move {
                             if force_refresh {
                                 yt.invalidate_stream(&track.id);
+                                delete_cached_stream(&db, track.id.clone());
                             }
-                            match yt.resolve_audio_stream(&track.id).await {
-                                Ok(resolved) => {
-                                    let is_current = latest_gen
-                                        .lock()
-                                        .map(|g| *g == generation)
-                                        .unwrap_or(false);
-                                    if is_current {
+                            match yt.resolve_audio_stream_opts(&track.id, force_refresh).await {
+                                Ok((resolved, fresh)) => {
+                                    if fresh {
+                                        persist_cached_stream(&db, &resolved);
+                                    }
+                                    if latest_gen.load(Ordering::Acquire) == generation {
                                         info!(video_id = %resolved.track.id, "Resolved stream URL");
                                         let _ = tx.send(BackendEvent::TrackMetadata {
                                             generation,
@@ -449,27 +516,76 @@ impl Backend {
                                             video_id: resolved.track.id,
                                             url: resolved.url,
                                             content_length: resolved.content_length,
+                                            user_agent: resolved.user_agent,
                                             start_secs,
                                         });
+                                        wake_ui(&ctx, main_hwnd);
                                     }
                                 }
                                 Err(e) => {
-                                    let _ = tx.send(BackendEvent::Error(format!(
-                                        "Could not play '{}': {e}",
-                                        track.title
-                                    )));
+                                    if latest_gen.load(Ordering::Acquire) == generation {
+                                        let _ = tx.send(BackendEvent::Error(format!(
+                                            "Could not play '{}': {e}",
+                                            track.title
+                                        )));
+                                        wake_ui(&ctx, main_hwnd);
+                                    }
                                 }
                             }
-                            wake_ui(&ctx, main_hwnd);
-                        });
+                        }));
                     }
-                    BackendCommand::Prefetch(video_id) => {
-                        let yt = yt.clone();
-                        tokio::spawn(async move {
-                            if let Err(e) = yt.resolve_audio_stream(&video_id).await {
-                                warn!(%video_id, "Prefetch failed: {e}");
+                    BackendCommand::PrefetchBatch(video_ids) => {
+                        active_prefetch_tasks.retain(|_, handle| !handle.is_finished());
+
+                        let mut desired: Vec<String> = Vec::with_capacity(2);
+                        for id in video_ids {
+                            if desired.len() >= 2 {
+                                break;
                             }
+                            if !desired.contains(&id) {
+                                desired.push(id);
+                            }
+                        }
+
+                        active_prefetch_tasks.retain(|id, handle| {
+                            let keep = desired.contains(id)
+                                || active_play_video_id.as_deref() == Some(id.as_str());
+                            if !keep {
+                                handle.abort();
+                            }
+                            keep
                         });
+
+                        for video_id in desired {
+                            if yt.is_cached_fresh(&video_id)
+                                || active_prefetch_tasks.contains_key(&video_id)
+                            {
+                                continue;
+                            }
+                            let yt = yt.clone();
+                            let db = db.clone();
+                            let sem = prefetch_sem.clone();
+                            let id_for_task = video_id.clone();
+                            let handle = tokio::spawn(async move {
+                                let Ok(_permit) = sem.acquire_owned().await else {
+                                    return;
+                                };
+                                if yt.is_cached_fresh(&id_for_task) {
+                                    return;
+                                }
+                                match yt.resolve_audio_stream_opts(&id_for_task, false).await {
+                                    Ok((resolved, fresh)) => {
+                                        if fresh {
+                                            persist_cached_stream(&db, &resolved);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        warn!(video_id = %id_for_task, "Prefetch failed: {e}");
+                                    }
+                                }
+                            });
+                            active_prefetch_tasks.insert(video_id, handle);
+                        }
                     }
                     BackendCommand::FetchRelated(video_id) => {
                         let yt = yt.clone();

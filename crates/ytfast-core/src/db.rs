@@ -17,6 +17,15 @@ pub struct PlaylistSummary {
     pub track_count: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedStreamRow {
+    pub track: Track,
+    pub url: String,
+    pub content_length: Option<u64>,
+    pub user_agent: Option<String>,
+    pub expires_at_unix: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LibrarySnapshot {
     pub liked: Vec<Track>,
@@ -88,7 +97,22 @@ impl LibraryDb {
                  played_at INTEGER NOT NULL
              );
 
-             CREATE INDEX IF NOT EXISTS idx_history_played_at ON play_history(played_at DESC);",
+             CREATE INDEX IF NOT EXISTS idx_history_played_at ON play_history(played_at DESC);
+
+             CREATE TABLE IF NOT EXISTS stream_cache (
+                 video_id TEXT PRIMARY KEY,
+                 url TEXT NOT NULL,
+                 content_length INTEGER,
+                 user_agent TEXT,
+                 expires_at_unix INTEGER NOT NULL,
+                 title TEXT NOT NULL,
+                 channel TEXT NOT NULL,
+                 duration_secs INTEGER,
+                 thumbnail_url TEXT,
+                 cached_at INTEGER NOT NULL
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_stream_cache_expires ON stream_cache(expires_at_unix);",
         )?;
         Ok(())
     }
@@ -316,6 +340,91 @@ impl LibraryDb {
         tx.commit()?;
         Ok(())
     }
+
+    pub fn load_fresh_streams(
+        &self,
+        min_expires_at_unix: u64,
+        limit: usize,
+    ) -> Result<Vec<CachedStreamRow>> {
+        self.conn.execute(
+            "DELETE FROM stream_cache WHERE expires_at_unix <= ?1",
+            params![min_expires_at_unix as i64],
+        )?;
+        let mut stmt = self.conn.prepare(
+            "SELECT video_id, title, channel, duration_secs, thumbnail_url,
+                    url, content_length, user_agent, expires_at_unix
+             FROM stream_cache
+             WHERE expires_at_unix > ?1
+             ORDER BY cached_at DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![min_expires_at_unix as i64, limit as i64],
+            |row| {
+                let track = Track {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    channel: row.get(2)?,
+                    duration_secs: row.get::<_, Option<i64>>(3)?.map(|d| d.max(0) as u64),
+                    thumbnail_url: row.get(4)?,
+                };
+                Ok(CachedStreamRow {
+                    track,
+                    url: row.get(5)?,
+                    content_length: row.get::<_, Option<i64>>(6)?.map(|c| c.max(0) as u64),
+                    user_agent: row.get(7)?,
+                    expires_at_unix: row.get::<_, i64>(8)?.max(0) as u64,
+                })
+            },
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn put_cached_stream(&self, row: &CachedStreamRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO stream_cache (
+                 video_id, url, content_length, user_agent, expires_at_unix,
+                 title, channel, duration_secs, thumbnail_url, cached_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(video_id) DO UPDATE SET
+                 url = excluded.url,
+                 content_length = excluded.content_length,
+                 user_agent = excluded.user_agent,
+                 expires_at_unix = excluded.expires_at_unix,
+                 title = excluded.title,
+                 channel = excluded.channel,
+                 duration_secs = excluded.duration_secs,
+                 thumbnail_url = excluded.thumbnail_url,
+                 cached_at = excluded.cached_at",
+            params![
+                row.track.id,
+                row.url,
+                row.content_length.map(|c| c as i64),
+                row.user_agent,
+                row.expires_at_unix as i64,
+                row.track.title,
+                row.track.channel,
+                row.track.duration_secs.map(|d| d as i64),
+                row.track.thumbnail_url,
+                now_unix(),
+            ],
+        )?;
+        self.conn.execute(
+            "DELETE FROM stream_cache WHERE video_id NOT IN (
+                 SELECT video_id FROM stream_cache ORDER BY cached_at DESC LIMIT 256
+             )",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_cached_stream(&self, video_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM stream_cache WHERE video_id = ?1",
+            params![video_id],
+        )?;
+        Ok(())
+    }
 }
 
 fn row_to_track(row: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
@@ -375,5 +484,34 @@ mod tests {
         let remaining = db.playlist_tracks(pl.id).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, b.id);
+    }
+
+    #[test]
+    fn stream_cache_persists_prunes_and_deletes() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let fresh = CachedStreamRow {
+            track: sample("fresh111111"),
+            url: "https://example.com/fresh.m4a".into(),
+            content_length: Some(123_456),
+            user_agent: Some("TestUA/1.0".into()),
+            expires_at_unix: 2_000_000_000,
+        };
+        let stale = CachedStreamRow {
+            track: sample("stale222222"),
+            url: "https://example.com/stale.m4a".into(),
+            content_length: None,
+            user_agent: None,
+            expires_at_unix: 1_000,
+        };
+
+        db.put_cached_stream(&fresh).unwrap();
+        db.put_cached_stream(&stale).unwrap();
+
+        let loaded = db.load_fresh_streams(10_000, 256).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0], fresh);
+
+        db.delete_cached_stream(&fresh.track.id).unwrap();
+        assert!(db.load_fresh_streams(10_000, 256).unwrap().is_empty());
     }
 }

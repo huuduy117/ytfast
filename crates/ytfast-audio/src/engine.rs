@@ -42,6 +42,7 @@ pub enum AudioCommand {
         video_id: String,
         url: String,
         content_length: Option<u64>,
+        user_agent: Option<String>,
         start_secs: Option<f64>,
     },
     Pause,
@@ -351,6 +352,10 @@ fn run_audio_thread(
 ) {
     let http = Client::builder()
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .connect_timeout(Duration::from_secs(5))
+        .tcp_keepalive(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(8)
         .timeout(Duration::from_secs(15))
         .build()
         .expect("reqwest blocking client");
@@ -498,6 +503,7 @@ fn run_audio_thread(
                     video_id,
                     url,
                     content_length,
+                    user_agent,
                     start_secs,
                 } => {
                     cancel_flag.store(false, Ordering::Relaxed);
@@ -529,6 +535,7 @@ fn run_audio_thread(
                         }
                     }
                     let out_rate = output.as_ref().map(|o| o.sample_rate).unwrap_or(48_000);
+                    let forbidden = Arc::new(AtomicBool::new(false));
 
                     match open_track(
                         http.clone(),
@@ -536,9 +543,11 @@ fn run_audio_thread(
                         video_id.clone(),
                         url,
                         content_length,
+                        user_agent,
                         start_secs,
                         out_rate,
                         cancel_flag.clone(),
+                        forbidden.clone(),
                     ) {
                         Ok(track) => {
                             active = Some(track);
@@ -550,6 +559,18 @@ fn run_audio_thread(
                         }
                         Err(e) => {
                             if cancel_flag.load(Ordering::Relaxed) {
+                                continue;
+                            }
+                            if forbidden.load(Ordering::Relaxed) {
+                                phase = PlaybackPhase::Loading;
+                                if let Some(out) = &mut output {
+                                    out.pause();
+                                }
+                                on_event(AudioEvent::StreamExpired {
+                                    generation,
+                                    video_id,
+                                    position_secs: start_secs.unwrap_or(0.0),
+                                });
                                 continue;
                             }
                             phase = PlaybackPhase::Stopped;
@@ -748,12 +769,20 @@ fn open_track(
     video_id: String,
     url: String,
     content_length: Option<u64>,
+    user_agent: Option<String>,
     start_secs: Option<f64>,
     out_rate: u32,
     cancel: Arc<AtomicBool>,
+    forbidden: Arc<AtomicBool>,
 ) -> Result<ActiveTrack> {
-    let forbidden = Arc::new(AtomicBool::new(false));
-    let source = HttpRangeSource::open(http, url, content_length, cancel, forbidden.clone())?;
+    let source = HttpRangeSource::open(
+        http,
+        url,
+        content_length,
+        user_agent,
+        cancel,
+        forbidden.clone(),
+    )?;
     let mss = MediaSourceStream::new(Box::new(source), Default::default());
 
     let mut hint = Hint::new();

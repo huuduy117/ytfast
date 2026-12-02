@@ -39,7 +39,7 @@ pub struct YtFastApp {
     status_notice: Option<String>,
     ytdlp_status: YtDlpStatus,
     generation: u64,
-    prefetched_id: Option<String>,
+    expired_retry_video_id: Option<String>,
     autoplay_seeded_for: Option<String>,
     show_eq: bool,
     mini_mode: bool,
@@ -89,7 +89,7 @@ impl YtFastApp {
             status_notice: None,
             ytdlp_status: YtDlpStatus::Checking,
             generation: 0,
-            prefetched_id: None,
+            expired_retry_video_id: None,
             autoplay_seeded_for: None,
             show_eq: false,
             mini_mode: false,
@@ -192,6 +192,7 @@ impl YtFastApp {
                         }
                         self.backend.send(BackendCommand::RecordPlay(track.clone()));
                         self.maybe_fetch_autoplay(&track.id);
+                        self.prefetch_upcoming();
                     }
                 }
                 BackendEvent::RelatedLoaded { seed_id, tracks } => {
@@ -199,7 +200,7 @@ impl YtFastApp {
                         && self.queue.current().map(|t| t.id.as_str()) == Some(seed_id.as_str())
                     {
                         self.queue.append_autoplay_tracks(tracks);
-                        self.maybe_prefetch_next();
+                        self.prefetch_upcoming();
                     }
                 }
                 BackendEvent::LibraryUpdated(snapshot) => {
@@ -231,12 +232,16 @@ impl YtFastApp {
                 BackendEvent::Audio(audio_ev) => match audio_ev {
                     AudioEvent::Snapshot(snap) => {
                         self.snapshot = snap;
-                        self.maybe_prefetch_next();
+                        if self.snapshot.phase == PlaybackPhase::Playing
+                            && self.snapshot.position_secs >= 2.0
+                        {
+                            self.expired_retry_video_id = None;
+                        }
                     }
                     AudioEvent::PrefetchHint { generation } => {
                         if generation == self.generation {
                             self.snapshot = self.backend.latest_audio_snapshot();
-                            self.maybe_prefetch_next();
+                            self.prefetch_upcoming();
                         }
                     }
                     AudioEvent::TrackFinished { generation, .. } => {
@@ -251,13 +256,22 @@ impl YtFastApp {
                         video_id,
                         position_secs,
                     } => {
-                        if generation == self.generation {
-                            if let Some(curr) = self.queue.current().cloned() {
-                                if curr.id == video_id {
-                                    self.status_notice =
-                                        Some("Stream URL expired, refreshing...".to_owned());
-                                    self.start_playback(curr, Some(position_secs), true);
-                                }
+                        if generation == self.generation
+                            && let Some(curr) = self.queue.current().cloned()
+                            && curr.id == video_id
+                        {
+                            if self.expired_retry_video_id.as_deref()
+                                == Some(video_id.as_str())
+                                && position_secs < 1.0
+                            {
+                                self.snapshot.phase = PlaybackPhase::Stopped;
+                                self.status_notice =
+                                    Some("Stream returned 403 after refresh.".to_owned());
+                            } else {
+                                self.expired_retry_video_id = Some(video_id);
+                                self.status_notice =
+                                    Some("Stream URL expired, refreshing...".to_owned());
+                                self.start_playback(curr, Some(position_secs), true);
                             }
                         }
                     }
@@ -285,7 +299,9 @@ impl YtFastApp {
         self.snapshot.position_secs = start_secs.unwrap_or(0.0);
         self.snapshot.duration_secs = track.duration_secs.map(|d| d as f64);
         self.status_notice = None;
-        self.prefetched_id = None;
+        if !force_refresh {
+            self.expired_retry_video_id = None;
+        }
 
         let track_id = track.id.clone();
         self.backend.send(BackendCommand::PlayTrack {
@@ -295,7 +311,6 @@ impl YtFastApp {
             force_refresh,
         });
         self.maybe_fetch_autoplay(&track_id);
-        self.maybe_prefetch_next();
         self.platform.sync_media(self.queue.current(), &self.snapshot);
     }
 
@@ -311,21 +326,14 @@ impl YtFastApp {
             .send(BackendCommand::FetchRelated(current_id.to_owned()));
     }
 
-    fn maybe_prefetch_next(&mut self) {
-        let Some(next) = self.queue.peek_next() else {
-            return;
-        };
-        if self.prefetched_id.as_deref() == Some(next.id.as_str()) {
-            return;
-        }
-        let should_prefetch = match self.snapshot.duration_secs {
-            Some(dur) if dur > 0.0 => (dur - self.snapshot.position_secs) <= 25.0,
-            _ => self.snapshot.position_secs >= 10.0,
-        };
-        if should_prefetch {
-            self.prefetched_id = Some(next.id.clone());
-            self.backend.send(BackendCommand::Prefetch(next.id.clone()));
-        }
+    fn prefetch_upcoming(&mut self) {
+        let ids: Vec<String> = self
+            .queue
+            .peek_upcoming(2)
+            .into_iter()
+            .map(|t| t.id.clone())
+            .collect();
+        self.backend.send(BackendCommand::PrefetchBatch(ids));
     }
 
     fn apply_actions(&mut self, ctx: &egui::Context, actions: Vec<UiAction>) {
@@ -361,8 +369,18 @@ impl YtFastApp {
                         self.start_playback(first, None, false);
                     }
                 }
-                UiAction::PlayNext(track) => self.queue.play_next(track),
-                UiAction::Enqueue(track) => self.queue.enqueue(track),
+                UiAction::PlayNext(track) => {
+                    self.queue.play_next(track);
+                    if self.queue.current().is_some() {
+                        self.prefetch_upcoming();
+                    }
+                }
+                UiAction::Enqueue(track) => {
+                    self.queue.enqueue(track);
+                    if self.queue.current().is_some() {
+                        self.prefetch_upcoming();
+                    }
+                }
                 UiAction::JumpToQueue(idx) => {
                     if let Some(track) = self.queue.jump_to_upcoming(idx) {
                         self.start_playback(track, None, false);
@@ -370,8 +388,16 @@ impl YtFastApp {
                 }
                 UiAction::RemoveFromQueue(idx) => {
                     self.queue.remove_upcoming(idx);
+                    if self.queue.current().is_some() {
+                        self.prefetch_upcoming();
+                    }
                 }
-                UiAction::ClearQueue => self.queue.clear_upcoming(),
+                UiAction::ClearQueue => {
+                    self.queue.clear_upcoming();
+                    if self.queue.current().is_some() {
+                        self.prefetch_upcoming();
+                    }
+                }
                 UiAction::ToggleLike(track) => {
                     // Optimistic heart toggle before SQLite write completes.
                     if self.library.liked_ids.contains(&track.id) {

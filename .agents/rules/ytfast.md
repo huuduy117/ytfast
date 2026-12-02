@@ -22,24 +22,24 @@ Native Rust desktop YouTube audio player & Winamp-style mini-deck built for mini
 - `crates/ytfast-core/src/`
   - `model.rs` — `Track`, `PlaybackPhase`, `PlaybackSnapshot`, `EqSettings`/`EqPreset`, `RepeatMode`, `VisualizerMode`, `format_time`.
   - `link.rs` — YouTube / YouTube Music watch, short, and playlist URL parser.
-  - `queue.rs` — `PlayQueue` (upcoming/history navigation, repeat modes, autoplay deduplication).
-  - `db.rs` — SQLite `LibraryDb` (`library.db`: Liked Songs, Play History, Local Playlists).
+  - `queue.rs` — `PlayQueue` (upcoming/history navigation, `peek_upcoming` multi-track prefetch peeking, repeat modes, autoplay deduplication).
+  - `db.rs` — SQLite `LibraryDb` (`library.db`: Liked Songs, Play History, Local Playlists, and persistent unexpired `stream_cache`).
   - `settings.rs` — `AppDirs` (`YTFAST_DATA_DIR`, portable `ytfast-data/`, OS data dir) & atomic `settings.json` persistence.
 - `crates/ytfast-youtube/src/`
-  - `lib.rs` — `YouTubeService` facade coordinating InnerTube, `yt-dlp`, and URL expiry cache.
-  - `innertube.rs` — Fast YouTube InnerTube search and related-track recommendations.
-  - `ytdlp.rs` — Direct M4A/AAC stream resolver + official GitHub `yt-dlp` SHA-256 verified downloader/updater.
-  - `cache.rs` — Stream URL expiry parser & in-memory cache with safety margin.
+  - `lib.rs` — `YouTubeService` facade coordinating InnerTube `/player` & `/browse` fast paths, `yt-dlp` fallback, singleflight deduplication (`InFlightGuard`), and URL expiry cache.
+  - `innertube.rs` — Fast YouTube InnerTube `/search`, `/next` (related), `/player` (direct M4A stream resolution), and `/browse` (playlists).
+  - `ytdlp.rs` — Lean fallback M4A/AAC stream & playlist resolver (`kill_on_drop(true)`) + official GitHub `yt-dlp` SHA-256 verified downloader/updater.
+  - `cache.rs` — Stream URL expiry parser & bounded in-memory cache with safety margin.
 - `crates/ytfast-audio/src/`
   - `engine.rs` — Dedicated `ytfast-audio` decode thread, lock-free-depth `OutputRing`, `LinearResampler`, `cpal` 100 ms stream, `AudioCommand`/`AudioEvent`.
-  - `stream.rs` — Seekable 256 KiB HTTP Range `MediaSource` with `403` expiry flagging.
+  - `stream.rs` — Seekable 256 KiB HTTP Range `MediaSource` with optional forwarded `User-Agent` and byte-0/mid-stream `403` expiry flagging.
   - `eq.rs` — 10-band peaking biquad `EqProcessor` (compacted active bands, flat passthrough, stereo balance, mono downmix).
   - `limiter.rs` — 8 ms `LookaheadLimiter` preventing EQ-boost clipping.
   - `vis.rs` — Lock-free `SpectrumTap` (precomputed 128-pt Hann FFT, 16 bars + peak hold + 64-pt oscilloscope).
 - `crates/ytfast-app/src/`
   - `main.rs` — Entry point (`eframe::run_native`, tracing setup, `windows_subsystem = "windows"` in release).
   - `app.rs` — `YtFastApp` state machine, action dispatcher, main window shell (top bar, player bar, queue, track list), visibility/repaint gating.
-  - `backend.rs` — `Backend` tokio router bridging UI, SQLite, `YouTubeService`, and `AudioEngine`.
+  - `backend.rs` — `Backend` tokio router bridging UI, SQLite (`stream_cache` seeding & async sync), `YouTubeService`, and `AudioEngine` with rapid-skip task cancellation (`AtomicU64` + `JoinHandle::abort`) and 2-track `PrefetchBatch` semaphore.
   - `platform/{mod,tray,hotkeys,media_keys}.rs` — Win32 tray minimize/restore (`SW_MINIMIZE` + COM `ITaskbarList`), `wake_ui`, tray menu, global hotkeys (`Ctrl+Alt+...`), SMTC media controls.
   - `ui/{mod,theme,sidebar,eq_panel,mini_player}.rs` — Centralized `theme.rs` tokens/fonts/vector icons/audio widgets and UI views.
 - `crates/ytfast-app/tests/windows_tray_e2e.rs` — Live Win32 E2E harness (tray hide/restore, mini-player toggle, clean quit, `GetProcessTimes`/`GetThreadTimes` hidden-CPU spin guard).
@@ -85,7 +85,7 @@ cargo run --release
 - **DO NOT** inline hardcoded `Color32::from_rgb(...)`, raw ASCII/emoji control buttons, uppercase section labels, or `ui.separator()` after every track/queue row.
 
 ### Persistence & Subprocesses
-- **DO** write `settings.json` and `yt-dlp.exe` atomically (`tmp` + `sync_all` + `rename`), verify `yt-dlp` downloads against `SHA2-256SUMS` via `ring`, and set `CREATE_NO_WINDOW` (`0x0800_0000`) on Windows subprocesses.
+- **DO** write `settings.json` and `yt-dlp.exe` atomically (`tmp` + `sync_all` + `rename`), verify `yt-dlp` downloads against `SHA2-256SUMS` via `ring`, and set `CREATE_NO_WINDOW` (`0x0800_0000`) plus `kill_on_drop(true)` on Windows subprocesses.
 
 ## 5. Agent Workflow
 

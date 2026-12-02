@@ -6,7 +6,7 @@ use url::Url;
 use ytfast_core::Track;
 
 /// Renew cached URLs 10 minutes before YouTube's `expire` timestamp.
-const EXPIRY_MARGIN_SECS: u64 = 600;
+pub const EXPIRY_MARGIN_SECS: u64 = 600;
 /// Fallback TTL when a URL carries no `expire=` parameter.
 const DEFAULT_TTL_SECS: u64 = 3600;
 
@@ -15,6 +15,7 @@ pub struct ResolvedStream {
     pub track: Track,
     pub url: String,
     pub content_length: Option<u64>,
+    pub user_agent: Option<String>,
     pub expires_at_unix: u64,
 }
 
@@ -78,6 +79,29 @@ impl StreamCache {
             map.remove(video_id);
         }
     }
+
+    pub fn contains_fresh(&self, video_id: &str) -> bool {
+        let now = now_unix_secs();
+        self.entries
+            .lock()
+            .ok()
+            .and_then(|map| map.get(video_id).map(|entry| entry.is_fresh_at(now)))
+            .unwrap_or(false)
+    }
+
+    pub fn seed(&self, streams: impl IntoIterator<Item = ResolvedStream>) {
+        let now = now_unix_secs();
+        if let Ok(mut map) = self.entries.lock() {
+            for stream in streams {
+                if map.len() >= 256 {
+                    break;
+                }
+                if stream.is_fresh_at(now) {
+                    map.insert(stream.track.id.clone(), stream);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -99,6 +123,7 @@ mod tests {
             },
             url: url.into(),
             content_length: None,
+            user_agent: None,
             expires_at_unix: 10_000,
         };
         assert!(stream.is_fresh_at(9_000));

@@ -137,6 +137,12 @@ impl YtDlp {
             .args([
                 "--no-playlist",
                 "--no-warnings",
+                "--no-check-formats",
+                "--no-cache-dir",
+                "--socket-timeout",
+                "15",
+                "--extractor-args",
+                "youtube:skip=hls,dash,translated_subs",
                 "-f",
                 AUDIO_FORMAT_SELECTOR,
                 "--dump-single-json",
@@ -165,7 +171,10 @@ impl YtDlp {
             .ok_or_else(|| anyhow!("yt-dlp returned no direct audio stream URL"))?
             .to_owned();
 
-        let content_length = json.get("filesize").and_then(Value::as_u64);
+        let content_length = json
+            .get("filesize")
+            .or_else(|| json.get("filesize_approx"))
+            .and_then(Value::as_u64);
         let now = now_unix_secs();
         let expires_at_unix = parse_expire_unix(&stream_url, now);
 
@@ -200,6 +209,7 @@ impl YtDlp {
             track,
             url: stream_url,
             content_length,
+            user_agent: None,
             expires_at_unix,
         })
     }
@@ -280,7 +290,8 @@ fn command_for(binary: &Path) -> Command {
     let mut cmd = Command::new(binary);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     // Prevent a console window from flashing over fullscreen games on Windows.
     #[cfg(target_os = "windows")]
     {

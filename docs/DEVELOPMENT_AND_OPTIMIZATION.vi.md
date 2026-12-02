@@ -153,7 +153,24 @@ Thay vì tiếp tục vá víu xung quanh `SW_HIDE`, loại bỏ hoàn toàn `Vi
 
 ---
 
-## 6. Tổng Kết Kết Quả Đo Đạc
+## 6. Tối Ưu Độ Trễ Phát Bài, Mở Playlist & Chuyển Bài (Next)
+
+1. **Đường nhanh InnerTube `/player` & `/browse` + Fallback `yt-dlp` Gọn Nhẹ (`crates/ytfast-youtube`)**:
+   - Bổ sung `InnerTubeClient::player` (thử `ANDROID_VR` rồi `IOS`, timeout 6s) để lấy trực tiếp URL `audio/mp4` (`mp4a`) không mã hóa chữ ký trong ~150–400 ms thay vì khởi tạo `yt-dlp.exe`, cùng `InnerTubeClient::playlist` qua `/youtubei/v1/browse` (timeout 8s) để tải danh sách phát nhanh.
+   - Tự động fallback sang `yt-dlp` với cờ gọn nhẹ (`--no-check-formats`, `--no-cache-dir`, `--socket-timeout 15`, `--extractor-args youtube:skip=hls,dash,translated_subs`, fallback `filesize_approx`) và `kill_on_drop(true)`.
+   - Bổ sung cơ chế gộp yêu cầu trùng `InFlightGuard` (`broadcast::channel`) trong `YouTubeService::resolve_audio_stream_opts` để thao tác `PlayTrack` chờ cùng luồng `Prefetch` đang chạy thay vì resolve lặp.
+2. **Prefetch Ngay 1–2 Bài Kế Tiếp (`ytfast-core`, `ytfast-app`)**:
+   - Bổ sung `PlayQueue::peek_upcoming(2)` và thay ngưỡng chờ `<= 25s` cuối bài bằng `prefetch_upcoming()` (`BackendCommand::PrefetchBatch`, giới hạn 2 luồng qua Tokio `Semaphore`), kích hoạt ngay khi có `TrackMetadata`, `RelatedLoaded`, thao tác sửa hàng đợi (`PlayNext`/`Enqueue`/`RemoveFromQueue`/`ClearQueue`), và giữ `AudioEvent::PrefetchHint` làm chốt an toàn cho bài dài.
+3. **Hủy Tác Vụ Cũ Khi Bấm Next Nhanh (`crates/ytfast-app/src/backend.rs`)**:
+   - Chuyển `latest_play_gen` sang `AtomicU64`, lưu `active_play_task` và `active_prefetch_tasks`, gọi `.abort()` ngay với tác vụ `OpenLink`/`PlayTrack` cũ (dừng tiến trình `yt-dlp.exe` con nhờ `kill_on_drop(true)`), hủy các prefetch không còn trong hàng đợi, và chặn mọi sự kiện `Ok`/`Err` từ generation cũ.
+4. **HTTP Pooling, Khôi Phục `403` Ở Byte 0 & Lưu Bền `stream_cache` Trong SQLite**:
+   - Tinh chỉnh `connect_timeout(5s)`, `tcp_keepalive(30s)`, `pool_idle_timeout(90s)` và `pool_max_idle_per_host(8)` cho cả hai `reqwest` client.
+   - Truyền `User-Agent` khớp InnerTube vào `HttpRangeSource` và sửa `AudioEngine::open_track` để lỗi `403` ngay ở byte 0 phát `AudioEvent::StreamExpired` (tự động `force_refresh` 1 lần qua `yt-dlp`, chống lặp bởi `expired_retry_video_id` trong `app.rs`).
+   - Bổ sung bảng `stream_cache` trong `LibraryDb` (`library.db`): nạp trước các URL còn hạn vào `StreamCache` khi khởi động, ghi bất đồng bộ bằng `spawn_blocking`, và xóa khi bị `403`/làm mới.
+
+---
+
+## 7. Tổng Kết Kết Quả Đo Đạc
 
 | Trạng thái / Hạng mục | Trước tối ưu | Sau tối ưu |
 | --- | --- | --- |
@@ -163,4 +180,6 @@ Thay vì tiếp tục vá víu xung quanh `SW_HIDE`, loại bỏ hoàn toàn `Vi
 | Tần suất thức dậy luồng audio decode | ~83 lần/giây (`sleep(12ms)`) | **~6–10 lần/giây** (`recv_timeout` + hysteresis) |
 | Cấp phát Heap trên luồng audio | 3 allocs/packet (~140/giây) | **0 allocs/packet** |
 | Chi phí FFT khi không bật Mini Visualizer | ~47 FFT/giây + `128×cos()` mỗi packet | **0% (bypass hoàn toàn)** |
-| Kiểm thử tự động | 16 unit tests | **18 unit tests + 3 live Win32 E2E tests (gồm CPU spin guard)** |
+| Phát bài mới / mở playlist chưa cache | Khởi động `yt-dlp.exe` (~1.5–4s mỗi bài, 2 lần khi mở playlist) | **Đường nhanh InnerTube `/player` & `/browse` (~150–400 ms) + fallback `yt-dlp` + SQLite `stream_cache`** |
+| Bấm Next sớm / chuyển bài liên tục | Trượt cache trước `<= 25s` cuối; chạy chồng nhiều tác vụ cũ | **Prefetch ngay 2 bài kế + singleflight + `JoinHandle::abort()` & `kill_on_drop(true)`** |
+| Kiểm thử tự động | 16 unit tests | **23 unit tests + 3 live Win32 E2E tests (gồm CPU spin guard)** |
