@@ -1,0 +1,206 @@
+use std::io::{self, Read, Seek, SeekFrom};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use reqwest::blocking::Client;
+use reqwest::header::{CONTENT_RANGE, RANGE};
+use symphonia::core::io::MediaSource;
+
+/// Fetch audio in 256 KiB HTTP Range chunks so playback stays under ~512 KiB RAM.
+const CHUNK_SIZE: usize = 256 * 1024;
+const MAX_RETRIES: usize = 2;
+
+/// Bounded-RAM seekable HTTP Range reader for `symphonia`.
+pub struct HttpRangeSource {
+    client: Client,
+    url: String,
+    pos: u64,
+    total_len: Option<u64>,
+    chunk_start: u64,
+    chunk: Vec<u8>,
+    cancel: Arc<AtomicBool>,
+    forbidden: Arc<AtomicBool>,
+}
+
+impl HttpRangeSource {
+    pub fn open(
+        client: Client,
+        url: String,
+        known_len: Option<u64>,
+        cancel: Arc<AtomicBool>,
+        forbidden: Arc<AtomicBool>,
+    ) -> io::Result<Self> {
+        let mut src = Self {
+            client,
+            url,
+            pos: 0,
+            total_len: known_len,
+            chunk_start: 0,
+            chunk: Vec::new(),
+            cancel,
+            forbidden,
+        };
+        // Prime the first chunk so total_len is known before symphonia probes the container.
+        src.fetch_chunk(0)?;
+        Ok(src)
+    }
+
+    fn fetch_chunk(&mut self, offset: u64) -> io::Result<()> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "playback cancelled"));
+        }
+        if let Some(len) = self.total_len {
+            if offset >= len {
+                self.chunk_start = offset;
+                self.chunk.clear();
+                return Ok(());
+            }
+        }
+
+        let end = match self.total_len {
+            Some(len) => (offset + CHUNK_SIZE as u64 - 1).min(len.saturating_sub(1)),
+            None => offset + CHUNK_SIZE as u64 - 1,
+        };
+        let range_header = format!("bytes={offset}-{end}");
+
+        let mut last_err = None;
+        for _ in 0..=MAX_RETRIES {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "playback cancelled"));
+            }
+            match self
+                .client
+                .get(&self.url)
+                .header(RANGE, &range_header)
+                .send()
+            {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.as_u16() == 403 {
+                        self.forbidden.store(true, Ordering::Relaxed);
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "YouTube stream URL returned 403 (expired)",
+                        ));
+                    }
+                    if status.as_u16() == 416 {
+                        self.chunk_start = offset;
+                        self.chunk.clear();
+                        return Ok(());
+                    }
+                    if !status.is_success() {
+                        last_err = Some(io::Error::other(format!("HTTP {status}")));
+                        continue;
+                    }
+
+                    if self.total_len.is_none() {
+                        if let Some(cr) = resp
+                            .headers()
+                            .get(CONTENT_RANGE)
+                            .and_then(|v| v.to_str().ok())
+                        {
+                            self.total_len = parse_content_range_total(cr);
+                        } else if let Some(cl) = resp.content_length() {
+                            if offset == 0 {
+                                self.total_len = Some(cl);
+                            }
+                        }
+                    }
+
+                    match resp.bytes() {
+                        Ok(bytes) => {
+                            self.chunk_start = offset;
+                            self.chunk.clear();
+                            self.chunk.extend_from_slice(&bytes);
+                            return Ok(());
+                        }
+                        Err(e) => last_err = Some(io::Error::other(e)),
+                    }
+                }
+                Err(e) => last_err = Some(io::Error::other(e)),
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| io::Error::other("HTTP range fetch failed")))
+    }
+}
+
+fn parse_content_range_total(header: &str) -> Option<u64> {
+    let (_, total) = header.rsplit_once('/')?;
+    total.trim().parse::<u64>().ok()
+}
+
+impl Read for HttpRangeSource {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "playback cancelled"));
+        }
+        if let Some(len) = self.total_len {
+            if self.pos >= len {
+                return Ok(0);
+            }
+        }
+
+        let chunk_end = self.chunk_start + self.chunk.len() as u64;
+        if self.pos < self.chunk_start || self.pos >= chunk_end {
+            self.fetch_chunk(self.pos)?;
+            if self.chunk.is_empty() {
+                return Ok(0);
+            }
+        }
+
+        let local = (self.pos - self.chunk_start) as usize;
+        let available = self.chunk.len().saturating_sub(local);
+        let n = available.min(buf.len());
+        buf[..n].copy_from_slice(&self.chunk[local..local + n]);
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for HttpRangeSource {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let target: i128 = match pos {
+            SeekFrom::Start(n) => i128::from(n),
+            SeekFrom::Current(delta) => i128::from(self.pos) + i128::from(delta),
+            SeekFrom::End(delta) => {
+                let len = self.total_len.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::Unsupported, "unknown stream length")
+                })?;
+                i128::from(len) + i128::from(delta)
+            }
+        };
+        if target < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot seek before start",
+            ));
+        }
+        self.pos = target as u64;
+        Ok(self.pos)
+    }
+}
+
+impl MediaSource for HttpRangeSource {
+    fn is_seekable(&self) -> bool {
+        self.total_len.is_some()
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.total_len
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_content_range_header() {
+        assert_eq!(parse_content_range_total("bytes 0-262143/4194304"), Some(4_194_304));
+        assert_eq!(parse_content_range_total("bytes 0-100/*"), None);
+    }
+}

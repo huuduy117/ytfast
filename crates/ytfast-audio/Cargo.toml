@@ -1,0 +1,13 @@
+[package]
+name = "ytfast-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ytfast-core = { path = "../ytfast-core" }
+anyhow.workspace = true
+reqwest.workspace = true
+tracing.workspace = true
+cpal = "0.15"
+symphonia = { version = "0.5", default-features = false, features = ["isomp4", "aac", "mp3", "ogg", "vorbis", "pcm"] }

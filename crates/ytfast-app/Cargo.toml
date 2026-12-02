@@ -1,0 +1,20 @@
+[package]
+name = "ytfast-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ytfast"
+path = "src/main.rs"
+
+[dependencies]
+ytfast-core = { path = "../ytfast-core" }
+ytfast-youtube = { path = "../ytfast-youtube" }
+ytfast-audio = { path = "../ytfast-audio" }
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+egui = "0.31"
