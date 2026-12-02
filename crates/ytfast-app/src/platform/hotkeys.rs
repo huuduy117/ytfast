@@ -4,7 +4,7 @@ use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use tracing::warn;
 
-use crate::platform::PlatformEvent;
+use crate::platform::{PlatformEvent, wake_ui};
 
 /// Default gaming-friendly global hotkeys (Ctrl+Alt+... avoids most in-game bindings).
 pub struct HotkeysHandle {
@@ -12,7 +12,11 @@ pub struct HotkeysHandle {
 }
 
 impl HotkeysHandle {
-    pub fn init(tx: mpsc::Sender<PlatformEvent>, ctx: egui::Context) -> Option<Self> {
+    pub fn init(
+        tx: mpsc::Sender<PlatformEvent>,
+        ctx: egui::Context,
+        main_hwnd: Option<isize>,
+    ) -> Option<Self> {
         let manager = match GlobalHotKeyManager::new() {
             Ok(m) => m,
             Err(e) => {
@@ -65,7 +69,7 @@ impl HotkeysHandle {
             };
             if let Some(ev) = mapped {
                 let _ = tx.send(ev);
-                ctx.request_repaint();
+                wake_ui(&ctx, main_hwnd);
             }
         }));
 

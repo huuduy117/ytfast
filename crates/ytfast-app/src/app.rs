@@ -8,7 +8,7 @@ use ytfast_core::{
 };
 
 use crate::backend::{Backend, BackendCommand, BackendEvent};
-use crate::platform::{PlatformEvent, PlatformHost};
+use crate::platform::{PlatformEvent, PlatformHost, show_window_native};
 use crate::ui::{self, ACCENT, ActiveView, BG_SURFACE, TEXT_MUTED, UiAction, WINAMP_GREEN};
 
 const MAIN_WINDOW_SIZE: [f32; 2] = [1140.0, 680.0];
@@ -45,8 +45,9 @@ pub struct YtFastApp {
 impl YtFastApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         ui::apply_theme(&cc.egui_ctx);
-        let backend = Backend::start(cc.egui_ctx.clone()).expect("failed to start ytfast backend");
         let platform = PlatformHost::init(cc);
+        let backend = Backend::start(cc.egui_ctx.clone(), platform.main_hwnd())
+            .expect("failed to start ytfast backend");
         let settings = backend.initial_settings.clone();
         let library = backend.initial_library.clone();
 
@@ -102,6 +103,7 @@ impl YtFastApp {
                     self.window_hidden = false;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    show_window_native(self.platform.main_hwnd());
                 }
                 PlatformEvent::TogglePlayPause => actions.push(UiAction::TogglePlayPause),
                 PlatformEvent::Play => {
@@ -126,13 +128,21 @@ impl YtFastApp {
                         self.window_hidden = false;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        show_window_native(self.platform.main_hwnd());
                     }
                     actions.push(UiAction::ToggleMiniMode);
                 }
                 PlatformEvent::Quit => {
-                    self.persist_settings();
                     self.force_quit = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    if self.window_hidden {
+                        let dirs = ytfast_core::AppDirs::resolve();
+                        let _ = self.settings.save_atomic(&dirs.settings_path());
+                        self.platform.shutdown();
+                        std::process::exit(0);
+                    } else {
+                        self.persist_settings();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
                 }
             }
         }
@@ -982,6 +992,7 @@ impl eframe::App for YtFastApp {
         // Intercept window close (X) and hide to System Tray for 0% GPU while gaming.
         if ctx.input(|i| i.viewport().close_requested())
             && self.settings.close_to_tray
+            && self.platform.has_tray()
             && !self.force_quit
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -1026,5 +1037,11 @@ impl eframe::App for YtFastApp {
         if !actions.is_empty() {
             self.apply_actions(ctx, actions);
         }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        tracing::info!("on_exit called, shutting down platform handles");
+        self.persist_settings();
+        self.platform.shutdown();
     }
 }

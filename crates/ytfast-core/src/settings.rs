@@ -15,6 +15,13 @@ pub struct AppDirs {
 
 impl AppDirs {
     pub fn resolve() -> Self {
+        if let Ok(custom) = std::env::var("YTFAST_DATA_DIR") {
+            if !custom.trim().is_empty() {
+                return Self {
+                    data_dir: PathBuf::from(custom),
+                };
+            }
+        }
         // Portable mode: if `ytfast-data` exists next to the executable, store everything there.
         if let Ok(exe) = std::env::current_exe() {
             if let Some(parent) = exe.parent() {

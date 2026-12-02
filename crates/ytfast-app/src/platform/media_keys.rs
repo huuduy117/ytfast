@@ -7,7 +7,7 @@ use souvlaki::{MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, M
 use tracing::warn;
 use ytfast_core::{PlaybackPhase, PlaybackSnapshot, Track};
 
-use crate::platform::PlatformEvent;
+use crate::platform::{PlatformEvent, wake_ui};
 
 pub struct MediaKeysHandle {
     controls: MediaControls,
@@ -20,6 +20,7 @@ impl MediaKeysHandle {
         cc: &eframe::CreationContext<'_>,
         tx: mpsc::Sender<PlatformEvent>,
         ctx: egui::Context,
+        main_hwnd: Option<isize>,
     ) -> Option<Self> {
         let hwnd: Option<*mut c_void> = cc.window_handle().ok().and_then(|h| match h.as_raw() {
             #[cfg(target_os = "windows")]
@@ -55,7 +56,7 @@ impl MediaKeysHandle {
             };
             if let Some(ev) = mapped {
                 let _ = tx.send(ev);
-                ctx.request_repaint();
+                wake_ui(&ctx, main_hwnd);
             }
         }) {
             warn!("Failed to attach OS media controls handler: {e:?}");

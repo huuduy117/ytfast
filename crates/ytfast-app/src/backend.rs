@@ -7,6 +7,8 @@ use ytfast_audio::{AudioCommand, AudioEngine, AudioEvent, SpectrumTap};
 use ytfast_core::{AppDirs, LibraryDb, LibrarySnapshot, Settings, Track, YouTubeLink};
 use ytfast_youtube::YouTubeService;
 
+use crate::platform::wake_ui;
+
 const HISTORY_LIMIT: usize = 50;
 
 pub enum BackendCommand {
@@ -81,7 +83,7 @@ pub struct Backend {
 }
 
 impl Backend {
-    pub fn start(ctx: egui::Context) -> anyhow::Result<Self> {
+    pub fn start(ctx: egui::Context, main_hwnd: Option<isize>) -> anyhow::Result<Self> {
         let dirs = AppDirs::resolve();
         let initial_settings = Settings::load(&dirs.settings_path());
         let db = LibraryDb::open(&dirs.library_db_path())?;
@@ -101,8 +103,16 @@ impl Backend {
         let audio_event_tx = event_tx.clone();
         let audio_ctx = ctx.clone();
         let audio = Arc::new(AudioEngine::spawn(move |ev| {
+            // Progress snapshots only repaint when visible (0% GPU while hidden in tray).
+            // Lifecycle transitions (TrackFinished, StreamExpired, Error) wake even while hidden
+            // so autoplay and 403 recovery keep music going seamlessly during games.
+            let needs_hidden_wake = !matches!(ev, AudioEvent::Snapshot(_));
             let _ = audio_event_tx.send(BackendEvent::Audio(ev));
-            audio_ctx.request_repaint();
+            if needs_hidden_wake {
+                wake_ui(&audio_ctx, main_hwnd);
+            } else {
+                audio_ctx.request_repaint();
+            }
         }));
         // Apply persisted audio preferences right away.
         audio.send(AudioCommand::SetVolume(initial_settings.volume));

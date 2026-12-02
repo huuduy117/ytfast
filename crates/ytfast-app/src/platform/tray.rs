@@ -1,34 +1,54 @@
 use std::sync::mpsc;
 
-use tracing::warn;
+use tracing::{info, warn};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-use crate::platform::PlatformEvent;
+use crate::platform::{PlatformEvent, wake_ui};
+
+fn map_tray_click(event: &TrayIconEvent) -> Option<PlatformEvent> {
+    match event {
+        TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        } => Some(PlatformEvent::ShowWindow),
+        _ => None,
+    }
+}
+
+fn map_menu_id(id: &MenuId) -> Option<PlatformEvent> {
+    match id.as_ref() {
+        "show" => Some(PlatformEvent::ShowWindow),
+        "play_pause" => Some(PlatformEvent::TogglePlayPause),
+        "next" => Some(PlatformEvent::NextTrack),
+        "prev" => Some(PlatformEvent::PreviousTrack),
+        "mini" => Some(PlatformEvent::ToggleMiniMode),
+        "quit" => Some(PlatformEvent::Quit),
+        _ => None,
+    }
+}
 
 pub struct TrayHandle {
     _icon: TrayIcon,
 }
 
 impl TrayHandle {
-    pub fn init(tx: mpsc::Sender<PlatformEvent>, ctx: egui::Context) -> Option<Self> {
-        let id_show = MenuId::new("show");
-        let id_play = MenuId::new("play_pause");
-        let id_next = MenuId::new("next");
-        let id_prev = MenuId::new("prev");
-        let id_mini = MenuId::new("mini");
-        let id_quit = MenuId::new("quit");
-
+    pub fn init(
+        tx: mpsc::Sender<PlatformEvent>,
+        ctx: egui::Context,
+        main_hwnd: Option<isize>,
+    ) -> Option<Self> {
         let menu = Menu::new();
         let items: [&dyn tray_icon::menu::IsMenuItem; 8] = [
-            &MenuItem::with_id(id_show.clone(), "Show ytfast", true, None),
+            &MenuItem::with_id("show", "Show ytfast", true, None),
             &PredefinedMenuItem::separator(),
-            &MenuItem::with_id(id_play.clone(), "Play / Pause", true, None),
-            &MenuItem::with_id(id_next.clone(), "Next Track", true, None),
-            &MenuItem::with_id(id_prev.clone(), "Previous Track", true, None),
-            &MenuItem::with_id(id_mini.clone(), "Winamp Mini-Player", true, None),
+            &MenuItem::with_id("play_pause", "Play / Pause", true, None),
+            &MenuItem::with_id("next", "Next Track", true, None),
+            &MenuItem::with_id("prev", "Previous Track", true, None),
+            &MenuItem::with_id("mini", "Winamp Mini-Player", true, None),
             &PredefinedMenuItem::separator(),
-            &MenuItem::with_id(id_quit.clone(), "Quit ytfast", true, None),
+            &MenuItem::with_id("quit", "Quit ytfast", true, None),
         ];
         if let Err(e) = menu.append_items(&items) {
             warn!("Failed to build tray menu: {e}");
@@ -43,7 +63,10 @@ impl TrayHandle {
             .with_menu_on_left_click(false)
             .build()
         {
-            Ok(t) => t,
+            Ok(t) => {
+                info!(rect = ?t.rect(), "System tray initialized");
+                t
+            }
             Err(e) => {
                 warn!("System tray unavailable: {e}");
                 return None;
@@ -53,40 +76,77 @@ impl TrayHandle {
         let click_tx = tx.clone();
         let click_ctx = ctx.clone();
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                let _ = click_tx.send(PlatformEvent::ShowWindow);
-                click_ctx.request_repaint();
+            if let Some(ev) = map_tray_click(&event) {
+                info!("Tray left-click received");
+                let _ = click_tx.send(ev);
+                wake_ui(&click_ctx, main_hwnd);
             }
         }));
 
-        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-            let mapped = if event.id == id_show {
-                Some(PlatformEvent::ShowWindow)
-            } else if event.id == id_play {
-                Some(PlatformEvent::TogglePlayPause)
-            } else if event.id == id_next {
-                Some(PlatformEvent::NextTrack)
-            } else if event.id == id_prev {
-                Some(PlatformEvent::PreviousTrack)
-            } else if event.id == id_mini {
-                Some(PlatformEvent::ToggleMiniMode)
-            } else if event.id == id_quit {
-                Some(PlatformEvent::Quit)
-            } else {
-                None
-            };
-            if let Some(ev) = mapped {
+        MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
+            info!(menu_id = ?event.id, "Tray menu event received");
+            if let Some(ev) = map_menu_id(&event.id) {
                 let _ = tx.send(ev);
-                ctx.request_repaint();
+                wake_ui(&ctx, main_hwnd);
             }
-        }));
+        })));
 
         Some(Self { _icon: tray })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_all_tray_menu_ids_and_left_click() {
+        assert!(matches!(
+            map_menu_id(&MenuId::new("show")),
+            Some(PlatformEvent::ShowWindow)
+        ));
+        assert!(matches!(
+            map_menu_id(&MenuId::new("play_pause")),
+            Some(PlatformEvent::TogglePlayPause)
+        ));
+        assert!(matches!(
+            map_menu_id(&MenuId::new("next")),
+            Some(PlatformEvent::NextTrack)
+        ));
+        assert!(matches!(
+            map_menu_id(&MenuId::new("prev")),
+            Some(PlatformEvent::PreviousTrack)
+        ));
+        assert!(matches!(
+            map_menu_id(&MenuId::new("mini")),
+            Some(PlatformEvent::ToggleMiniMode)
+        ));
+        assert!(matches!(
+            map_menu_id(&MenuId::new("quit")),
+            Some(PlatformEvent::Quit)
+        ));
+        assert!(map_menu_id(&MenuId::new("unknown")).is_none());
+
+        let click_up = TrayIconEvent::Click {
+            id: tray_icon::TrayIconId::new("ytfast"),
+            position: tray_icon::dpi::PhysicalPosition::new(0.0, 0.0),
+            rect: tray_icon::Rect::default(),
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+        };
+        assert!(matches!(
+            map_tray_click(&click_up),
+            Some(PlatformEvent::ShowWindow)
+        ));
+
+        let right_click = TrayIconEvent::Click {
+            id: tray_icon::TrayIconId::new("ytfast"),
+            position: tray_icon::dpi::PhysicalPosition::new(0.0, 0.0),
+            rect: tray_icon::Rect::default(),
+            button: MouseButton::Right,
+            button_state: MouseButtonState::Up,
+        };
+        assert!(map_tray_click(&right_click).is_none());
     }
 }
 
