@@ -52,6 +52,81 @@ impl RECT {
     }
 }
 
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct FILETIME {
+    dw_low_date_time: u32,
+    dw_high_date_time: u32,
+}
+
+impl FILETIME {
+    fn to_u64(self) -> u64 {
+        (u64::from(self.dw_high_date_time) << 32) | u64::from(self.dw_low_date_time)
+    }
+}
+
+const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetProcessTimes(
+        hprocess: HWND,
+        creation: *mut FILETIME,
+        exit: *mut FILETIME,
+        kernel: *mut FILETIME,
+        user: *mut FILETIME,
+    ) -> BOOL;
+    fn OpenThread(desired_access: u32, inherit_handle: BOOL, thread_id: u32) -> HWND;
+    fn GetThreadTimes(
+        hthread: HWND,
+        creation: *mut FILETIME,
+        exit: *mut FILETIME,
+        kernel: *mut FILETIME,
+        user: *mut FILETIME,
+    ) -> BOOL;
+    fn CloseHandle(handle: HWND) -> BOOL;
+}
+
+fn thread_cpu_ms(tid: u32) -> u64 {
+    let h = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, tid) };
+    if h.is_null() {
+        return 0;
+    }
+    let (mut c, mut e, mut k, mut u) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    let ok = unsafe { GetThreadTimes(h, &mut c, &mut e, &mut k, &mut u) };
+    unsafe { CloseHandle(h) };
+    if ok == 0 {
+        return 0;
+    }
+    (k.to_u64() + u.to_u64()) / 10_000
+}
+
+/// Returns total process CPU time (kernel + user) in milliseconds.
+fn process_cpu_ms(child: &Child) -> u64 {
+    use std::os::windows::io::AsRawHandle;
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    let ok = unsafe {
+        GetProcessTimes(
+            child.as_raw_handle() as HWND,
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    assert!(ok != 0, "GetProcessTimes failed");
+    // FILETIME ticks are 100 ns intervals -> 10_000 ticks per millisecond.
+    (kernel.to_u64() + user.to_u64()) / 10_000
+}
+
 #[link(name = "user32")]
 unsafe extern "system" {
     fn EnumWindows(
@@ -372,5 +447,62 @@ fn close_exits_immediately_when_close_to_tray_disabled() {
     assert!(
         !window_exists(tray_hwnd),
         "tray icon must be cleaned up on normal close"
+    );
+}
+
+#[test]
+fn hidden_tray_window_does_not_spin_cpu() {
+    let mut app = AppHarness::launch("hidden_cpu", true);
+    let (main_hwnd, tray_hwnd) = app.wait_for_windows();
+
+    // Hide to tray via WM_CLOSE
+    post(main_hwnd, WM_CLOSE, 0, 0);
+    assert!(
+        wait_until(Duration::from_secs(5), || !is_visible(main_hwnd)),
+        "WM_CLOSE should hide window to tray"
+    );
+
+    // Let hide flush + any trailing WM_MOUSELEAVE settle, then measure 1.5s of hidden CPU time.
+    let mut dummy_pid: u32 = 0;
+    let main_tid = unsafe { GetWindowThreadProcessId(main_hwnd, &mut dummy_pid) };
+    let tray_tid = unsafe { GetWindowThreadProcessId(tray_hwnd, &mut dummy_pid) };
+    thread::sleep(Duration::from_millis(250));
+    let cpu_before = process_cpu_ms(&app.child);
+    let main_before = thread_cpu_ms(main_tid);
+    let tray_before = thread_cpu_ms(tray_tid);
+    thread::sleep(Duration::from_millis(1500));
+    let cpu_after = process_cpu_ms(&app.child);
+    let main_after = thread_cpu_ms(main_tid);
+    let tray_after = thread_cpu_ms(tray_tid);
+    let delta_after_hide = cpu_after.saturating_sub(cpu_before);
+    eprintln!(
+        "[hidden_cpu] after close-to-tray: proc={} ms, main_tid({})={} ms, tray_tid({})={} ms / 1500 ms wall",
+        delta_after_hide,
+        main_tid,
+        main_after.saturating_sub(main_before),
+        tray_tid,
+        tray_after.saturating_sub(tray_before),
+    );
+
+    // Also verify a tray wake (Play/Pause while hidden) does NOT re-trigger a 1-core spin.
+    send_cmd(tray_hwnd, CMD_PLAY_PAUSE);
+    thread::sleep(Duration::from_millis(250));
+    let cpu_wake_before = process_cpu_ms(&app.child);
+    thread::sleep(Duration::from_millis(1500));
+    let cpu_wake_after = process_cpu_ms(&app.child);
+    let delta_after_wake = cpu_wake_after.saturating_sub(cpu_wake_before);
+    eprintln!("[hidden_cpu] after hidden tray wake: {delta_after_wake} ms CPU / 1500 ms wall");
+
+    send_cmd(tray_hwnd, CMD_QUIT);
+    let _ = app.wait_exit(Duration::from_secs(5));
+
+    // A 1-core busy spin burns ~1500 ms CPU per 1500 ms wall; true ControlFlow::Wait uses <30 ms.
+    assert!(
+        delta_after_hide < 150,
+        "hidden window spun CPU after close-to-tray: {delta_after_hide} ms CPU in 1500 ms wall"
+    );
+    assert!(
+        delta_after_wake < 150,
+        "hidden window spun CPU after tray wake: {delta_after_wake} ms CPU in 1500 ms wall"
     );
 }

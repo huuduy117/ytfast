@@ -26,23 +26,21 @@ pub enum PlatformEvent {
 mod win32 {
     use std::ffi::c_void;
 
-    pub const WM_SIZE: u32 = 0x0005;
+    pub const WM_PAINT: u32 = 0x000F;
     pub const SW_SHOW: i32 = 5;
-
-    #[repr(C)]
-    #[derive(Default)]
-    pub struct RECT {
-        pub left: i32,
-        pub top: i32,
-        pub right: i32,
-        pub bottom: i32,
-    }
+    pub const RDW_VALIDATE: u32 = 0x0008;
+    pub const RDW_NOINTERNALPAINT: u32 = 0x0010;
 
     #[link(name = "user32")]
     unsafe extern "system" {
         pub fn IsWindowVisible(hwnd: *mut c_void) -> i32;
-        pub fn GetClientRect(hwnd: *mut c_void, rect: *mut RECT) -> i32;
         pub fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
+        pub fn RedrawWindow(
+            hwnd: *mut c_void,
+            lprc_update: *const c_void,
+            hrgn_update: *mut c_void,
+            flags: u32,
+        ) -> i32;
         pub fn ShowWindow(hwnd: *mut c_void, cmd_show: i32) -> i32;
         pub fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
     }
@@ -56,32 +54,63 @@ pub fn extract_main_hwnd(cc: &eframe::CreationContext<'_>) -> Option<isize> {
     })
 }
 
+#[cfg(target_os = "windows")]
+unsafe fn post_hidden_paint(raw: *mut c_void) {
+    unsafe {
+        // Clear any stale RDW_INTERNALPAINT / dirty region, then post an explicit WM_PAINT.
+        // Unlike RedrawWindow(RDW_INTERNALPAINT) (which Windows ignores on SW_HIDE windows),
+        // an explicit PostMessageW(WM_PAINT) reaches winit's WndProc directly, emitting
+        // WindowEvent::RedrawRequested so eframe runs update() AND clears its internal
+        // pending-redraw state -> ControlFlow::Wait (0% CPU).
+        win32::RedrawWindow(
+            raw,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            win32::RDW_VALIDATE | win32::RDW_NOINTERNALPAINT,
+        );
+        win32::PostMessageW(raw, win32::WM_PAINT, 0, 0);
+    }
+}
+
+/// Flushes any pending `eframe` redraw on a hidden (`SW_HIDE`) Windows HWND via explicit `WM_PAINT`.
+///
+/// When `ViewportCommand::Visible(false)` hides the window, `ShowWindow(SW_HIDE)` fires
+/// `Focused(false)` / `CursorLeft` and leaves a pending redraw in `eframe`. Because Windows
+/// never synthesizes `WM_PAINT` for hidden windows, `winit::about_to_wait` would otherwise spin
+/// `ControlFlow::WaitUntil` at 100% of one logical CPU core. Posting explicit `WM_PAINT` triggers
+/// `WindowEvent::RedrawRequested`, lets `update()` run empty while hidden, and cleanly transitions
+/// `eframe` back into `ControlFlow::Wait` (0% CPU).
+pub fn post_hidden_flush(main_hwnd: Option<isize>, only_if_already_hidden: bool) {
+    #[cfg(target_os = "windows")]
+    if let Some(hwnd) = main_hwnd {
+        let raw = hwnd as *mut c_void;
+        unsafe {
+            if !only_if_already_hidden || win32::IsWindowVisible(raw) == 0 {
+                post_hidden_paint(raw);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (main_hwnd, only_if_already_hidden);
+}
+
 /// Wakes `eframe` even when the window is hidden in the Windows System Tray (`SW_HIDE`).
 ///
-/// On Windows, `RedrawWindow` and `WM_PAINT` are ignored for hidden windows, while
-/// `WM_SIZE` with the existing client size triggers `eframe`'s synchronous `RepaintNow`
-/// path so tray actions, hotkeys, and track transitions execute while staying 100% hidden.
+/// When hidden on Windows, we MUST NOT call `ctx.request_repaint()` because `UserEvent::RequestRepaint`
+/// schedules `RedrawWindow` (ignored by Windows on hidden windows), leaving `eframe` spinning one CPU
+/// core. Posting an explicit `WM_PAINT` directly triggers `WindowEvent::RedrawRequested` cleanly.
 pub fn wake_ui(ctx: &egui::Context, main_hwnd: Option<isize>) {
-    ctx.request_repaint();
     #[cfg(target_os = "windows")]
     if let Some(hwnd) = main_hwnd {
         let raw = hwnd as *mut c_void;
         unsafe {
             if win32::IsWindowVisible(raw) == 0 {
-                let mut rect = win32::RECT::default();
-                let (w, h) = if win32::GetClientRect(raw, &mut rect) != 0 {
-                    (
-                        (rect.right - rect.left).max(1) as usize,
-                        (rect.bottom - rect.top).max(1) as usize,
-                    )
-                } else {
-                    (1140, 680)
-                };
-                let lparam = ((h << 16) | (w & 0xFFFF)) as isize;
-                win32::PostMessageW(raw, win32::WM_SIZE, 0, lparam);
+                post_hidden_paint(raw);
+                return;
             }
         }
     }
+    ctx.request_repaint();
 }
 
 pub fn show_window_native(main_hwnd: Option<isize>) {

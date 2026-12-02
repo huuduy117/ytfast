@@ -68,9 +68,12 @@ pub struct EqProcessor {
     sample_rate: f64,
     settings: EqSettings,
     preamp_gain: f64,
+    has_preamp: bool,
     left_gain: f32,
     right_gain: f32,
     filters: [Biquad; 10],
+    active_bands: [usize; 10],
+    active_count: usize,
 }
 
 impl EqProcessor {
@@ -79,9 +82,12 @@ impl EqProcessor {
             sample_rate: f64::from(sample_rate.max(8_000)),
             settings: EqSettings::default(),
             preamp_gain: 1.0,
+            has_preamp: false,
             left_gain: 1.0,
             right_gain: 1.0,
             filters: [Biquad::default(); 10],
+            active_bands: [0; 10],
+            active_count: 0,
         };
         proc.update(settings);
         proc
@@ -93,11 +99,17 @@ impl EqProcessor {
             return;
         }
         self.settings = clamped;
-        self.preamp_gain = 10_f64.powf(f64::from(clamped.preamp_db) / 20.0);
+        self.has_preamp = clamped.preamp_db.abs() >= FLAT_THRESHOLD_DB;
+        self.preamp_gain = if self.has_preamp {
+            10_f64.powf(f64::from(clamped.preamp_db) / 20.0)
+        } else {
+            1.0
+        };
         // Attenuate the opposite channel for clean stereo balance without boosting above 0 dB.
         self.left_gain = (1.0 - clamped.balance.max(0.0)).clamp(0.0, 1.0);
         self.right_gain = (1.0 + clamped.balance.min(0.0)).clamp(0.0, 1.0);
 
+        self.active_count = 0;
         for (idx, &freq) in EQ_BANDS_HZ.iter().enumerate() {
             let mut next = Biquad::peaking(
                 self.sample_rate,
@@ -108,6 +120,10 @@ impl EqProcessor {
             // Preserve filter state across small slider moves to avoid clicks.
             next.z1 = self.filters[idx].z1;
             next.z2 = self.filters[idx].z2;
+            if next.active {
+                self.active_bands[self.active_count] = idx;
+                self.active_count += 1;
+            }
             self.filters[idx] = next;
         }
     }
@@ -136,15 +152,18 @@ impl EqProcessor {
     /// Processes interleaved stereo samples in place.
     /// Balance and mono still apply even when the 10-band EQ is bypassed.
     pub fn process_stereo(&mut self, samples: &mut [f32]) {
-        if self.settings.enabled {
+        if self.settings.enabled && (self.active_count > 0 || self.has_preamp) {
             let preamp = self.preamp_gain;
+            let has_preamp = self.has_preamp;
+            let active = &self.active_bands[..self.active_count];
             for frame in samples.chunks_exact_mut(2) {
                 for (ch, sample) in frame.iter_mut().enumerate() {
-                    let mut x = f64::from(*sample) * preamp;
-                    for filter in &mut self.filters {
-                        if filter.active {
-                            x = filter.process_sample(ch, x);
-                        }
+                    let mut x = f64::from(*sample);
+                    if has_preamp {
+                        x *= preamp;
+                    }
+                    for &band_idx in active {
+                        x = self.filters[band_idx].process_sample(ch, x);
                     }
                     *sample = x as f32;
                 }
@@ -177,6 +196,19 @@ mod tests {
     #[test]
     fn disabled_eq_is_exact_passthrough() {
         let mut eq = EqProcessor::new(48_000, EqSettings::default());
+        let mut buf = [0.25_f32, -0.5, 0.75, -0.1];
+        let orig = buf;
+        eq.process_stereo(&mut buf);
+        assert_eq!(buf, orig);
+    }
+
+    #[test]
+    fn enabled_but_flat_eq_is_exact_passthrough() {
+        let settings = EqSettings {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut eq = EqProcessor::new(48_000, settings);
         let mut buf = [0.25_f32, -0.5, 0.75, -0.1];
         let orig = buf;
         eq.process_stereo(&mut buf);

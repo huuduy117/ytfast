@@ -53,7 +53,10 @@ impl LookaheadLimiter {
 
             let delayed = self.delay[self.write_pos];
             self.delay[self.write_pos] = [in_l, in_r];
-            self.write_pos = (self.write_pos + 1) % len;
+            self.write_pos += 1;
+            if self.write_pos == len {
+                self.write_pos = 0;
+            }
 
             // Detect peak on the incoming sample 8 ms ahead of what we output now.
             let peak = in_l.abs().max(in_r.abs());

@@ -45,6 +45,7 @@ pub struct YtFastApp {
     mini_show_pl: bool,
     shade_mode: bool,
     window_hidden: bool,
+    was_visible: bool,
     force_quit: bool,
 }
 
@@ -94,6 +95,7 @@ impl YtFastApp {
             mini_show_pl: false,
             shade_mode: false,
             window_hidden: false,
+            was_visible: true,
             force_quit: false,
         }
     }
@@ -228,6 +230,12 @@ impl YtFastApp {
                     AudioEvent::Snapshot(snap) => {
                         self.snapshot = snap;
                         self.maybe_prefetch_next();
+                    }
+                    AudioEvent::PrefetchHint { generation } => {
+                        if generation == self.generation {
+                            self.snapshot = self.backend.latest_audio_snapshot();
+                            self.maybe_prefetch_next();
+                        }
                     }
                     AudioEvent::TrackFinished { generation, .. } => {
                         if generation == self.generation {
@@ -1234,7 +1242,8 @@ impl YtFastApp {
 impl eframe::App for YtFastApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Intercept window close (X) and hide to System Tray for 0% GPU while gaming.
-        if ctx.input(|i| i.viewport().close_requested())
+        if !self.window_hidden
+            && ctx.input(|i| i.viewport().close_requested())
             && self.settings.close_to_tray
             && self.platform.has_tray()
             && !self.force_quit
@@ -1242,13 +1251,25 @@ impl eframe::App for YtFastApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.window_hidden = true;
+            self.backend.set_ui_visible(false);
+            self.backend.set_visualizer_active(false);
+            self.backend.schedule_hidden_flush();
         }
 
         self.drain_backend_events();
 
         let mut actions = Vec::new();
         self.drain_platform_events(ctx, &mut actions);
-        if !self.window_hidden {
+
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let ui_visible = !self.window_hidden && !minimized;
+        if ui_visible && !self.was_visible {
+            // Pull fresh audio progress immediately when restored from tray or taskbar.
+            self.snapshot = self.backend.latest_audio_snapshot();
+        }
+        self.was_visible = ui_visible;
+
+        if ui_visible {
             self.handle_shortcuts(ctx, &mut actions);
 
             if self.mini_mode {
@@ -1267,12 +1288,6 @@ impl eframe::App for YtFastApp {
                     self.mini_show_pl,
                     &mut actions,
                 );
-                // Repaint ~30fps only while actively playing and visualizer is enabled.
-                if self.snapshot.phase == PlaybackPhase::Playing
-                    && self.settings.visualizer_mode != VisualizerMode::Off
-                {
-                    ctx.request_repaint_after(Duration::from_millis(33));
-                }
             } else {
                 self.draw_main_window(ctx, &mut actions);
             }
@@ -1280,6 +1295,21 @@ impl eframe::App for YtFastApp {
 
         if !actions.is_empty() {
             self.apply_actions(ctx, actions);
+        }
+
+        // Sync visibility & visualizer flags after actions so audio/FFT gating takes effect immediately.
+        let ui_visible = !self.window_hidden && !minimized;
+        let vis_active = ui_visible
+            && self.mini_mode
+            && self.settings.visualizer_mode != VisualizerMode::Off
+            && self.snapshot.phase == PlaybackPhase::Playing;
+        self.backend.set_ui_visible(ui_visible);
+        self.backend.set_visualizer_active(vis_active);
+
+        // Repaint at ~30 FPS strictly when the mini-player visualizer is visible and playing.
+        // Hidden/minimized windows do 0 repaints/sec (0% GPU); main window uses ~4 FPS snapshots.
+        if vis_active {
+            ctx.request_repaint_after(Duration::from_millis(33));
         }
     }
 

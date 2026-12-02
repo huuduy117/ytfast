@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use reqwest::blocking::Client;
-use symphonia::core::audio::SampleBuffer;
+use symphonia::core::audio::{SampleBuffer, SignalSpec};
 use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
@@ -25,6 +25,13 @@ use crate::vis::SpectrumTap;
 
 /// Keep ~0.5 seconds of stereo float PCM queued between decoder and audio callback (~192 KiB).
 const MAX_QUEUED_FRAMES: usize = 24_000;
+/// Hysteresis low-water mark when visualizer is off (~333 ms buffered -> ~167 ms decode bursts,
+/// cutting audio thread wakeups from ~83 Hz down to ~6-10 Hz).
+const LOW_WATER_FRAMES: usize = 16_000;
+/// Tighter low-water mark when the mini-player visualizer is actively rendered (~33 ms cadence).
+const VIS_LOW_WATER_FRAMES: usize = 22_400;
+/// Visible progress snapshot cadence (~4 FPS is plenty for mm:ss + scrubber without GPU churn).
+const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(250);
 /// Default output buffer length (100 ms) so gaming CPU spikes never cause crackles.
 const TARGET_BUFFER_MS: u32 = 100;
 
@@ -50,6 +57,9 @@ pub enum AudioCommand {
 #[derive(Clone, Debug)]
 pub enum AudioEvent {
     Snapshot(PlaybackSnapshot),
+    /// Emitted once per track when crossing the next-track prefetch threshold so background
+    /// prefetch works seamlessly even while hidden in tray with 0 periodic UI snapshots.
+    PrefetchHint { generation: u64 },
     TrackFinished { generation: u64, video_id: String },
     StreamExpired { generation: u64, video_id: String, position_secs: f64 },
     Error { generation: u64, message: String },
@@ -57,6 +67,7 @@ pub enum AudioEvent {
 
 struct OutputRing {
     samples: Mutex<VecDeque<f32>>,
+    queued_frames: AtomicUsize,
     target_volume: AtomicU32,
     muted: AtomicBool,
     played_frames: AtomicU64,
@@ -66,6 +77,7 @@ impl OutputRing {
     fn new(volume: f32) -> Arc<Self> {
         Arc::new(Self {
             samples: Mutex::new(VecDeque::with_capacity(MAX_QUEUED_FRAMES * 2)),
+            queued_frames: AtomicUsize::new(0),
             target_volume: AtomicU32::new(volume.clamp(0.0, 1.0).to_bits()),
             muted: AtomicBool::new(false),
             played_frames: AtomicU64::new(0),
@@ -75,16 +87,19 @@ impl OutputRing {
     fn clear(&self) {
         if let Ok(mut q) = self.samples.lock() {
             q.clear();
+            self.queued_frames.store(0, Ordering::Release);
         }
     }
 
+    #[inline]
     fn queued_frames(&self) -> usize {
-        self.samples.lock().map(|q| q.len() / 2).unwrap_or(0)
+        self.queued_frames.load(Ordering::Relaxed)
     }
 
     fn push_stereo(&self, data: &[f32]) {
         if let Ok(mut q) = self.samples.lock() {
             q.extend(data.iter().copied());
+            self.queued_frames.store(q.len() / 2, Ordering::Release);
         }
     }
 }
@@ -212,6 +227,7 @@ where
                 }
             }
             if frames_consumed > 0 {
+                ring.queued_frames.store(q.len() / 2, Ordering::Release);
                 ring.played_frames
                     .fetch_add(frames_consumed, Ordering::Relaxed);
             }
@@ -227,6 +243,9 @@ pub struct AudioEngine {
     cmd_tx: mpsc::Sender<AudioCommand>,
     cancel_flag: Arc<AtomicBool>,
     spectrum: Arc<SpectrumTap>,
+    ui_visible: Arc<AtomicBool>,
+    visualizer_active: Arc<AtomicBool>,
+    latest_snapshot: Arc<Mutex<PlaybackSnapshot>>,
 }
 
 impl AudioEngine {
@@ -234,18 +253,37 @@ impl AudioEngine {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let spectrum = SpectrumTap::new();
+        let ui_visible = Arc::new(AtomicBool::new(true));
+        let visualizer_active = Arc::new(AtomicBool::new(false));
+        let latest_snapshot = Arc::new(Mutex::new(PlaybackSnapshot::default()));
 
         let thread_cancel = cancel_flag.clone();
         let thread_spectrum = spectrum.clone();
+        let thread_ui_visible = ui_visible.clone();
+        let thread_vis_active = visualizer_active.clone();
+        let thread_snapshot = latest_snapshot.clone();
         thread::Builder::new()
             .name("ytfast-audio".into())
-            .spawn(move || run_audio_thread(cmd_rx, thread_cancel, thread_spectrum, on_event))
+            .spawn(move || {
+                run_audio_thread(
+                    cmd_rx,
+                    thread_cancel,
+                    thread_spectrum,
+                    thread_ui_visible,
+                    thread_vis_active,
+                    thread_snapshot,
+                    on_event,
+                )
+            })
             .expect("spawn audio thread");
 
         Self {
             cmd_tx,
             cancel_flag,
             spectrum,
+            ui_visible,
+            visualizer_active,
+            latest_snapshot,
         }
     }
 
@@ -258,6 +296,25 @@ impl AudioEngine {
 
     pub fn spectrum(&self) -> Arc<SpectrumTap> {
         self.spectrum.clone()
+    }
+
+    pub fn ui_visible_flag(&self) -> Arc<AtomicBool> {
+        self.ui_visible.clone()
+    }
+
+    pub fn set_ui_visible(&self, visible: bool) {
+        self.ui_visible.store(visible, Ordering::Relaxed);
+    }
+
+    pub fn set_visualizer_active(&self, active: bool) {
+        self.visualizer_active.store(active, Ordering::Relaxed);
+    }
+
+    pub fn latest_snapshot(&self) -> PlaybackSnapshot {
+        self.latest_snapshot
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -280,12 +337,16 @@ struct ActiveTrack {
     forbidden: Arc<AtomicBool>,
     resampler: LinearResampler,
     eof: bool,
+    prefetch_notified: bool,
 }
 
 fn run_audio_thread(
     cmd_rx: mpsc::Receiver<AudioCommand>,
     cancel_flag: Arc<AtomicBool>,
     spectrum: Arc<SpectrumTap>,
+    ui_visible: Arc<AtomicBool>,
+    visualizer_active: Arc<AtomicBool>,
+    latest_snapshot: Arc<Mutex<PlaybackSnapshot>>,
     on_event: impl Fn(AudioEvent) + Send + 'static,
 ) {
     let http = Client::builder()
@@ -303,28 +364,45 @@ fn run_audio_thread(
     let mut volume = 0.8_f32;
     let mut muted = false;
     let mut last_report = Instant::now();
+    let mut draining_buffer = false;
+    let mut pending_cmd: Option<AudioCommand> = None;
+
+    // Reusable per-packet scratch buffers -> 0 heap allocations in the steady-state decode loop.
+    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let mut sample_buf_spec: Option<(u64, SignalSpec)> = None;
+    let mut stereo_buf: Vec<f32> = Vec::with_capacity(4096);
+    let mut resample_buf: Vec<f32> = Vec::with_capacity(4096);
 
     let emit_snapshot = |phase: PlaybackPhase,
                          active: &Option<ActiveTrack>,
                          volume: f32,
                          muted: bool,
+                         force_emit: bool,
                          on_event: &dyn Fn(AudioEvent)| {
         let (position_secs, duration_secs) = active
             .as_ref()
             .map(|a| (a.position_secs, a.duration_secs))
             .unwrap_or((0.0, None));
-        on_event(AudioEvent::Snapshot(PlaybackSnapshot {
+        let snap = PlaybackSnapshot {
             phase,
             position_secs,
             duration_secs,
             volume,
             muted,
-        }));
+        };
+        if let Ok(mut guard) = latest_snapshot.lock() {
+            *guard = snap.clone();
+        }
+        if force_emit || ui_visible.load(Ordering::Relaxed) {
+            on_event(AudioEvent::Snapshot(snap));
+        }
     };
 
     loop {
         // When idle or paused, block cleanly on cmd_rx -> 0% CPU.
-        let cmd = if phase == PlaybackPhase::Playing && active.is_some() {
+        let cmd = if let Some(c) = pending_cmd.take() {
+            Some(c)
+        } else if phase == PlaybackPhase::Playing && active.is_some() {
             match cmd_rx.try_recv() {
                 Ok(c) => Some(c),
                 Err(mpsc::TryRecvError::Empty) => None,
@@ -348,12 +426,12 @@ fn run_audio_thread(
                 AudioCommand::SetVolume(v) => {
                     volume = v.clamp(0.0, 1.0);
                     ring.target_volume.store(volume.to_bits(), Ordering::Relaxed);
-                    emit_snapshot(phase, &active, volume, muted, &on_event);
+                    emit_snapshot(phase, &active, volume, muted, true, &on_event);
                 }
                 AudioCommand::SetMuted(m) => {
                     muted = m;
                     ring.muted.store(m, Ordering::Relaxed);
-                    emit_snapshot(phase, &active, volume, muted, &on_event);
+                    emit_snapshot(phase, &active, volume, muted, true, &on_event);
                 }
                 AudioCommand::SetEq(settings) => {
                     eq.update(settings);
@@ -361,25 +439,28 @@ fn run_audio_thread(
                 AudioCommand::Pause => {
                     if phase == PlaybackPhase::Playing {
                         phase = PlaybackPhase::Paused;
+                        draining_buffer = false;
                         if let Some(out) = &mut output {
                             out.pause();
                         }
                         spectrum.clear();
-                        emit_snapshot(phase, &active, volume, muted, &on_event);
+                        emit_snapshot(phase, &active, volume, muted, true, &on_event);
                     }
                 }
                 AudioCommand::Resume => {
                     if phase == PlaybackPhase::Paused && active.is_some() {
                         phase = PlaybackPhase::Playing;
+                        draining_buffer = false;
                         if let Some(out) = &mut output {
                             out.play();
                         }
-                        emit_snapshot(phase, &active, volume, muted, &on_event);
+                        emit_snapshot(phase, &active, volume, muted, true, &on_event);
                     }
                 }
                 AudioCommand::Stop => {
                     active = None;
                     phase = PlaybackPhase::Stopped;
+                    draining_buffer = false;
                     ring.clear();
                     eq.reset();
                     limiter.reset();
@@ -387,7 +468,7 @@ fn run_audio_thread(
                     if let Some(out) = &mut output {
                         out.pause();
                     }
-                    emit_snapshot(phase, &active, volume, muted, &on_event);
+                    emit_snapshot(phase, &active, volume, muted, true, &on_event);
                 }
                 AudioCommand::Seek(target_secs) => {
                     if let Some(track) = &mut active {
@@ -401,10 +482,12 @@ fn run_audio_thread(
                                 track.decoder.reset();
                                 track.position_secs = clamped;
                                 track.eof = false;
+                                track.prefetch_notified = false;
+                                draining_buffer = false;
                                 ring.clear();
                                 eq.reset();
                                 limiter.reset();
-                                emit_snapshot(phase, &active, volume, muted, &on_event);
+                                emit_snapshot(phase, &active, volume, muted, true, &on_event);
                             }
                             Err(e) => warn!("Seek failed: {e}"),
                         }
@@ -424,7 +507,8 @@ fn run_audio_thread(
                     spectrum.clear();
                     active = None;
                     phase = PlaybackPhase::Loading;
-                    emit_snapshot(phase, &active, volume, muted, &on_event);
+                    draining_buffer = false;
+                    emit_snapshot(phase, &active, volume, muted, true, &on_event);
 
                     if output.is_none() {
                         match AudioOutput::open(ring.clone()) {
@@ -439,7 +523,7 @@ fn run_audio_thread(
                                     generation,
                                     message: format!("Audio device error: {e}"),
                                 });
-                                emit_snapshot(phase, &active, volume, muted, &on_event);
+                                emit_snapshot(phase, &active, volume, muted, true, &on_event);
                                 continue;
                             }
                         }
@@ -462,7 +546,7 @@ fn run_audio_thread(
                             if let Some(out) = &mut output {
                                 out.play();
                             }
-                            emit_snapshot(phase, &active, volume, muted, &on_event);
+                            emit_snapshot(phase, &active, volume, muted, true, &on_event);
                         }
                         Err(e) => {
                             if cancel_flag.load(Ordering::Relaxed) {
@@ -476,7 +560,7 @@ fn run_audio_thread(
                                 generation,
                                 message: format!("Playback failed: {e}"),
                             });
-                            emit_snapshot(phase, &active, volume, muted, &on_event);
+                            emit_snapshot(phase, &active, volume, muted, true, &on_event);
                         }
                     }
                 }
@@ -495,27 +579,54 @@ fn run_audio_thread(
                 let vid = track.video_id.clone();
                 active = None;
                 phase = PlaybackPhase::Stopped;
+                draining_buffer = false;
                 spectrum.clear();
                 if let Some(out) = &mut output {
                     out.pause();
                 }
-                emit_snapshot(phase, &active, volume, muted, &on_event);
+                emit_snapshot(phase, &active, volume, muted, true, &on_event);
                 on_event(AudioEvent::TrackFinished {
                     generation,
                     video_id: vid,
                 });
             } else {
-                thread::sleep(Duration::from_millis(20));
+                match cmd_rx.recv_timeout(Duration::from_millis(40)) {
+                    Ok(c) => pending_cmd = Some(c),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             }
             continue;
         }
 
-        if ring.queued_frames() >= MAX_QUEUED_FRAMES {
-            if last_report.elapsed() >= Duration::from_millis(200) {
+        let vis_on = visualizer_active.load(Ordering::Relaxed);
+        let low_water = if vis_on {
+            VIS_LOW_WATER_FRAMES
+        } else {
+            LOW_WATER_FRAMES
+        };
+        let queued = ring.queued_frames();
+        if queued >= MAX_QUEUED_FRAMES {
+            draining_buffer = true;
+        } else if queued <= low_water {
+            draining_buffer = false;
+        }
+
+        if draining_buffer {
+            if last_report.elapsed() >= SNAPSHOT_INTERVAL {
                 last_report = Instant::now();
-                emit_snapshot(phase, &active, volume, muted, &on_event);
+                emit_snapshot(phase, &active, volume, muted, false, &on_event);
             }
-            thread::sleep(Duration::from_millis(12));
+            let wait_dur = if vis_on {
+                Duration::from_millis(20)
+            } else {
+                Duration::from_millis(80)
+            };
+            match cmd_rx.recv_timeout(wait_dur) {
+                Ok(c) => pending_cmd = Some(c),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
             continue;
         }
 
@@ -527,23 +638,53 @@ fn run_audio_thread(
                 match track.decoder.decode(&packet) {
                     Ok(decoded) => {
                         let frames = decoded.frames();
-                        let mut sample_buf =
-                            SampleBuffer::<f32>::new(decoded.capacity() as u64, *decoded.spec());
-                        sample_buf.copy_interleaved_ref(decoded);
-                        let raw = sample_buf.samples();
-                        let mut stereo = to_stereo(raw, track.src_channels);
-                        let mut resampled = track.resampler.process(&stereo);
-                        stereo.clear();
-                        eq.process_stereo(&mut resampled);
-                        // Tap spectrum & oscilloscope post-EQ and pre-volume (0% volume still animates).
-                        spectrum.push_stereo(&resampled);
-                        limiter.process_stereo(&mut resampled);
-                        ring.push_stereo(&resampled);
+                        let cap = decoded.capacity() as u64;
+                        let spec = *decoded.spec();
+                        let needs_alloc = match sample_buf_spec {
+                            Some((prev_cap, prev_spec)) => cap > prev_cap || spec != prev_spec,
+                            None => true,
+                        };
+                        if needs_alloc {
+                            sample_buf = Some(SampleBuffer::<f32>::new(cap, spec));
+                            sample_buf_spec = Some((cap, spec));
+                        }
+                        let sbuf = sample_buf.as_mut().expect("sample buffer initialized");
+                        sbuf.copy_interleaved_ref(decoded);
+                        let raw = sbuf.samples();
+
+                        if track.src_channels == 2 {
+                            track.resampler.process_into(raw, &mut resample_buf);
+                        } else {
+                            to_stereo_into(raw, track.src_channels, &mut stereo_buf);
+                            track.resampler.process_into(&stereo_buf, &mut resample_buf);
+                        }
+
+                        eq.process_stereo(&mut resample_buf);
+                        // Skip FFT/metering completely when mini-player visualizer is not visible.
+                        if visualizer_active.load(Ordering::Relaxed) {
+                            spectrum.push_stereo(&resample_buf);
+                        }
+                        limiter.process_stereo(&mut resample_buf);
+                        ring.push_stereo(&resample_buf);
 
                         track.position_secs += frames as f64 / f64::from(track.src_rate);
-                        if last_report.elapsed() >= Duration::from_millis(200) {
+
+                        if !track.prefetch_notified {
+                            let should_prefetch = match track.duration_secs {
+                                Some(dur) if dur > 0.0 => (dur - track.position_secs) <= 25.0,
+                                _ => track.position_secs >= 10.0,
+                            };
+                            if should_prefetch {
+                                track.prefetch_notified = true;
+                                let generation = track.generation;
+                                emit_snapshot(phase, &active, volume, muted, false, &on_event);
+                                on_event(AudioEvent::PrefetchHint { generation });
+                            }
+                        }
+
+                        if last_report.elapsed() >= SNAPSHOT_INTERVAL {
                             last_report = Instant::now();
-                            emit_snapshot(phase, &active, volume, muted, &on_event);
+                            emit_snapshot(phase, &active, volume, muted, false, &on_event);
                         }
                     }
                     Err(SymphoniaError::DecodeError(_)) => continue,
@@ -569,6 +710,7 @@ fn run_audio_thread(
                     let pos = track.position_secs;
                     active = None;
                     phase = PlaybackPhase::Loading;
+                    draining_buffer = false;
                     ring.clear();
                     if let Some(out) = &mut output {
                         out.pause();
@@ -582,6 +724,7 @@ fn run_audio_thread(
                     let generation = track.generation;
                     active = None;
                     phase = PlaybackPhase::Stopped;
+                    draining_buffer = false;
                     ring.clear();
                     spectrum.clear();
                     if let Some(out) = &mut output {
@@ -591,7 +734,7 @@ fn run_audio_thread(
                         generation,
                         message: format!("Stream interrupted: {e}"),
                     });
-                    emit_snapshot(phase, &active, volume, muted, &on_event);
+                    emit_snapshot(phase, &active, volume, muted, true, &on_event);
                 }
             }
         }
@@ -678,28 +821,30 @@ fn open_track(
         forbidden,
         resampler: LinearResampler::new(src_rate, out_rate),
         eof: false,
+        prefetch_notified: false,
     })
 }
 
-fn to_stereo(raw: &[f32], channels: usize) -> Vec<f32> {
+fn to_stereo_into(raw: &[f32], channels: usize, out: &mut Vec<f32>) {
+    out.clear();
     if channels == 2 {
-        return raw.to_vec();
+        out.extend_from_slice(raw);
+        return;
     }
     if channels == 1 {
-        let mut out = Vec::with_capacity(raw.len() * 2);
+        out.reserve(raw.len() * 2);
         for &s in raw {
             out.push(s);
             out.push(s);
         }
-        return out;
+        return;
     }
     let ch = channels.max(1);
-    let mut out = Vec::with_capacity((raw.len() / ch) * 2);
+    out.reserve((raw.len() / ch) * 2);
     for frame in raw.chunks_exact(ch) {
         out.push(frame[0]);
         out.push(frame[1]);
     }
-    out
 }
 
 /// Fast stereo linear resampler for mismatched track vs. WASAPI sample rates (e.g. 44.1kHz -> 48kHz).
@@ -719,13 +864,15 @@ impl LinearResampler {
         }
     }
 
-    fn process(&mut self, stereo: &[f32]) -> Vec<f32> {
+    fn process_into(&mut self, stereo: &[f32], out: &mut Vec<f32>) {
+        out.clear();
         if (self.ratio - 1.0).abs() < 1e-6 || stereo.len() < 2 {
-            return stereo.to_vec();
+            out.extend_from_slice(stereo);
+            return;
         }
         let in_frames = stereo.len() / 2;
         let est_out = ((in_frames as f64) / self.ratio).ceil() as usize + 4;
-        let mut out = Vec::with_capacity(est_out * 2);
+        out.reserve(est_out * 2);
 
         while (self.phase as usize) < in_frames {
             let idx = self.phase as usize;
@@ -743,6 +890,5 @@ impl LinearResampler {
         }
         self.phase -= in_frames as f64;
         self.prev = [stereo[stereo.len() - 2], stereo[stereo.len() - 1]];
-        out
     }
 }

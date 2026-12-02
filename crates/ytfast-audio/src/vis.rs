@@ -1,10 +1,19 @@
 use std::f32::consts::PI;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 pub const SPECTRUM_BARS: usize = 16;
 pub const WAVE_SAMPLES: usize = 64;
 const FFT_SIZE: usize = 128;
+
+fn hann_window() -> &'static [f32; FFT_SIZE] {
+    static WINDOW: OnceLock<[f32; FFT_SIZE]> = OnceLock::new();
+    WINDOW.get_or_init(|| {
+        std::array::from_fn(|i| {
+            0.5 * (1.0 - (2.0 * PI * i as f32 / (FFT_SIZE as f32 - 1.0)).cos())
+        })
+    })
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct VisSnapshot {
@@ -65,6 +74,7 @@ impl SpectrumTap {
         let mut re = [0.0_f32; FFT_SIZE];
         let mut im = [0.0_f32; FFT_SIZE];
 
+        let window = hann_window();
         let start = interleaved.len() - FFT_SIZE * 2;
         for i in 0..FFT_SIZE {
             let l = interleaved[start + i * 2];
@@ -73,8 +83,7 @@ impl SpectrumTap {
             if i % 2 == 0 {
                 self.wave[i / 2].store(mono.clamp(-1.0, 1.0).to_bits(), Ordering::Relaxed);
             }
-            let w = 0.5 * (1.0 - (2.0 * PI * i as f32 / (FFT_SIZE as f32 - 1.0)).cos());
-            re[i] = mono * w;
+            re[i] = mono * window[i];
         }
 
         fft_radix2(&mut re, &mut im);

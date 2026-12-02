@@ -26,11 +26,15 @@ directories = "6"
 rusqlite = { version = "0.32", features = ["bundled"] }
 
 [profile.release]
+opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
 panic = "abort"
 
-# Keep audio decoding and egui snappy during debug runs while our crates stay incremental.
+# Keep audio decoding/DSP and egui snappy during debug runs while our app crate stays incremental.
 [profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.ytfast-audio]
 opt-level = 2
