@@ -1,9 +1,11 @@
-use std::time::Duration;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use reqwest::Client;
 use reqwest::header::USER_AGENT;
 use serde_json::{Value, json};
+use tracing::debug;
 use ytfast_core::Track;
 
 use crate::cache::{ResolvedStream, now_unix_secs, parse_expire_unix};
@@ -12,10 +14,14 @@ const INNERTUBE_SEARCH: &str = "https://www.youtube.com/youtubei/v1/search?prett
 const INNERTUBE_NEXT: &str = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false";
 const INNERTUBE_PLAYER: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
 const INNERTUBE_BROWSE: &str = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false";
+const YT_SW_JS_DATA: &str = "https://www.youtube.com/sw.js_data";
+const INNERTUBE_VISITOR_ID: &str =
+    "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false";
 
 const PLAYER_TIMEOUT: Duration = Duration::from_secs(6);
 const BROWSE_TIMEOUT: Duration = Duration::from_secs(8);
 const API_TIMEOUT: Duration = Duration::from_secs(8);
+const VISITOR_TIMEOUT: Duration = Duration::from_secs(4);
 const PLAYLIST_TRACK_LIMIT: usize = 500;
 
 struct PlayerProfile {
@@ -28,44 +34,113 @@ struct PlayerProfile {
     device_model: &'static str,
     os_name: &'static str,
     os_version: &'static str,
-    android_sdk_version: Option<u32>,
 }
 
-const PLAYER_PROFILES: [PlayerProfile; 2] = [
-    PlayerProfile {
-        name: "ANDROID_VR",
-        client_name: "ANDROID_VR",
-        client_version: "1.60.19",
-        client_id_header: "28",
-        user_agent: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-        device_make: "Oculus",
-        device_model: "Quest 3",
-        os_name: "Android",
-        os_version: "12L",
-        android_sdk_version: Some(32),
-    },
-    PlayerProfile {
-        name: "IOS",
-        client_name: "IOS",
-        client_version: "20.10.4",
-        client_id_header: "5",
-        user_agent: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
-        device_make: "Apple",
-        device_model: "iPhone16,2",
-        os_name: "iPhone",
-        os_version: "18.3.2.22D82",
-        android_sdk_version: None,
-    },
-];
+const PLAYER_PROFILES: [PlayerProfile; 1] = [PlayerProfile {
+    name: "VISIONOS",
+    client_name: "VISIONOS",
+    client_version: "1.02",
+    client_id_header: "101",
+    user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+    device_make: "Apple",
+    device_model: "RealityDevice17,1",
+    os_name: "visionOS",
+    os_version: "26.5.23O471",
+}];
 
 #[derive(Clone)]
 pub struct InnerTubeClient {
     http: Client,
+    visitor_data: Arc<RwLock<Option<String>>>,
 }
 
 impl InnerTubeClient {
     pub fn new(http: Client) -> Self {
-        Self { http }
+        Self {
+            http,
+            visitor_data: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    fn cached_visitor_data(&self) -> Option<String> {
+        self.visitor_data.read().ok().and_then(|g| g.clone())
+    }
+
+    fn store_visitor_data(&self, vd: String) {
+        if let Ok(mut guard) = self.visitor_data.write() {
+            *guard = Some(vd);
+        }
+    }
+
+    fn record_visitor_data(&self, resp: &Value) {
+        if let Some(vd) = resp
+            .get("responseContext")
+            .and_then(|rc| rc.get("visitorData"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.store_visitor_data(vd.to_owned());
+        }
+    }
+
+    pub async fn ensure_visitor_data(&self) -> Option<String> {
+        if let Some(existing) = self.cached_visitor_data() {
+            return Some(existing);
+        }
+
+        let t0 = Instant::now();
+        let body = json!({ "context": Self::client_context() });
+        if let Ok(resp) = self
+            .http
+            .post(INNERTUBE_VISITOR_ID)
+            .timeout(VISITOR_TIMEOUT)
+            .json(&body)
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(json_val) = resp.json::<Value>().await
+            && let Some(vd) = json_val
+                .get("responseContext")
+                .and_then(|rc| rc.get("visitorData"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            debug!(
+                elapsed_ms = t0.elapsed().as_millis() as u64,
+                source = "visitor_id",
+                "timing: visitorData initialized"
+            );
+            let vd = vd.to_owned();
+            self.store_visitor_data(vd.clone());
+            return Some(vd);
+        }
+
+        if let Ok(resp) = self
+            .http
+            .get(YT_SW_JS_DATA)
+            .timeout(VISITOR_TIMEOUT)
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(text) = resp.text().await
+            && let Some(vd) = parse_sw_js_visitor_data(&text)
+        {
+            debug!(
+                elapsed_ms = t0.elapsed().as_millis() as u64,
+                source = "sw.js_data",
+                "timing: visitorData initialized"
+            );
+            self.store_visitor_data(vd.clone());
+            return Some(vd);
+        }
+
+        debug!(
+            elapsed_ms = t0.elapsed().as_millis() as u64,
+            "timing: visitorData bootstrap unavailable"
+        );
+        None
     }
 
     fn client_context() -> Value {
@@ -99,6 +174,7 @@ impl InnerTubeClient {
             .await
             .context("InnerTube search JSON decode failed")?;
 
+        self.record_visitor_data(&resp);
         Ok(extract_tracks(&resp, "videoRenderer", limit))
     }
 
@@ -121,6 +197,7 @@ impl InnerTubeClient {
             .await
             .context("InnerTube next JSON decode failed")?;
 
+        self.record_visitor_data(&resp);
         let mut tracks = extract_tracks(&resp, "playlistPanelVideoRenderer", limit);
         if tracks.is_empty() {
             tracks = extract_tracks(&resp, "compactVideoRenderer", limit);
@@ -130,21 +207,24 @@ impl InnerTubeClient {
     }
 
     pub async fn player(&self, video_id: &str) -> Result<ResolvedStream> {
+        let visitor_data = self.ensure_visitor_data().await;
+        let has_visitor_data = visitor_data.is_some();
         let mut last_err = None;
         for profile in &PLAYER_PROFILES {
+            let profile_start = Instant::now();
             let mut client_obj = json!({
                 "clientName": profile.client_name,
                 "clientVersion": profile.client_version,
                 "deviceMake": profile.device_make,
                 "deviceModel": profile.device_model,
+                "userAgent": profile.user_agent,
                 "osName": profile.os_name,
                 "osVersion": profile.os_version,
                 "hl": "en",
                 "gl": "US"
             });
-            if let (Some(sdk), Some(obj)) = (profile.android_sdk_version, client_obj.as_object_mut())
-            {
-                obj.insert("androidSdkVersion".to_owned(), json!(sdk));
+            if let (Some(vd), Some(obj)) = (&visitor_data, client_obj.as_object_mut()) {
+                obj.insert("visitorData".to_owned(), json!(vd));
             }
             let body = json!({
                 "context": { "client": client_obj },
@@ -153,37 +233,92 @@ impl InnerTubeClient {
                 "racyCheckOk": true
             });
 
-            let resp_res = self
+            let mut req = self
                 .http
                 .post(INNERTUBE_PLAYER)
                 .timeout(PLAYER_TIMEOUT)
                 .header(USER_AGENT, profile.user_agent)
+                .header("Origin", "https://www.youtube.com")
                 .header("X-YouTube-Client-Name", profile.client_id_header)
-                .header("X-YouTube-Client-Version", profile.client_version)
-                .json(&body)
-                .send()
-                .await;
+                .header("X-YouTube-Client-Version", profile.client_version);
+            if let Some(vd) = &visitor_data {
+                req = req.header("X-Goog-Visitor-Id", vd);
+            }
+            let resp_res = req.json(&body).send().await;
 
             match resp_res {
-                Ok(resp) => match resp.error_for_status() {
-                    Ok(ok_resp) => match ok_resp.json::<Value>().await {
+                Ok(resp) => {
+                    let http_status = resp.status();
+                    if !http_status.is_success() {
+                        let elapsed_ms = profile_start.elapsed().as_millis() as u64;
+                        debug!(
+                            video_id,
+                            profile = profile.name,
+                            http_status = http_status.as_u16(),
+                            has_visitor_data,
+                            elapsed_ms,
+                            "timing: innertube /player HTTP error"
+                        );
+                        last_err = Some(anyhow!("HTTP {} from {}", http_status, profile.name));
+                        continue;
+                    }
+                    match resp.json::<Value>().await {
                         Ok(json_val) => {
                             let now = now_unix_secs();
+                            let elapsed_ms = profile_start.elapsed().as_millis() as u64;
                             if let Some(resolved) =
                                 parse_player_response(&json_val, video_id, profile.user_agent, now)
                             {
+                                debug!(
+                                    video_id,
+                                    profile = profile.name,
+                                    has_visitor_data,
+                                    elapsed_ms,
+                                    "timing: innertube /player succeeded"
+                                );
                                 return Ok(resolved);
                             }
+                            let miss_reason = diagnose_player_miss(&json_val);
+                            debug!(
+                                video_id,
+                                profile = profile.name,
+                                has_visitor_data,
+                                elapsed_ms,
+                                reason = %miss_reason,
+                                "timing: innertube /player rejected response"
+                            );
                             last_err = Some(anyhow!(
-                                "InnerTube player ({}) returned no direct M4A stream",
+                                "InnerTube player ({}): {miss_reason}",
                                 profile.name
                             ));
                         }
-                        Err(e) => last_err = Some(anyhow!(e)),
-                    },
-                    Err(e) => last_err = Some(anyhow!(e)),
-                },
-                Err(e) => last_err = Some(anyhow!(e)),
+                        Err(e) => {
+                            let elapsed_ms = profile_start.elapsed().as_millis() as u64;
+                            debug!(
+                                video_id,
+                                profile = profile.name,
+                                has_visitor_data,
+                                elapsed_ms,
+                                err = %e,
+                                "timing: innertube /player JSON decode failed"
+                            );
+                            last_err = Some(anyhow!(e));
+                        }
+                    }
+                }
+                Err(e) => {
+                    let elapsed_ms = profile_start.elapsed().as_millis() as u64;
+                    debug!(
+                        video_id,
+                        profile = profile.name,
+                        has_visitor_data,
+                        elapsed_ms,
+                        timeout = e.is_timeout(),
+                        err = %e,
+                        "timing: innertube /player request failed"
+                    );
+                    last_err = Some(anyhow!(e));
+                }
             }
         }
 
@@ -213,6 +348,7 @@ impl InnerTubeClient {
             .await
             .context("InnerTube browse JSON decode failed")?;
 
+        self.record_visitor_data(&resp);
         Ok(parse_playlist_response(&resp, PLAYLIST_TRACK_LIMIT))
     }
 }
@@ -355,6 +491,108 @@ pub(crate) fn parse_playlist_response(resp: &Value, limit: usize) -> (String, Ve
 fn parse_json_u64(v: &Value) -> Option<u64> {
     v.as_u64()
         .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+pub(crate) fn parse_sw_js_visitor_data(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_start();
+    let json_str = trimmed.strip_prefix(")]}'").unwrap_or(trimmed).trim_start();
+    let val: Value = serde_json::from_str(json_str).ok()?;
+
+    if let Some(direct) = val
+        .get(0)
+        .and_then(|v| v.get(2))
+        .and_then(|v| v.get(0))
+        .and_then(|v| v.get(0))
+        .and_then(|v| v.get(13))
+        .and_then(Value::as_str)
+        && looks_like_visitor_data(direct)
+    {
+        return Some(direct.to_owned());
+    }
+
+    find_visitor_data_recursive(&val)
+}
+
+fn looks_like_visitor_data(s: &str) -> bool {
+    s.len() >= 16
+        && (s.starts_with("Cgt") || s.starts_with("Cg"))
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'=')
+}
+
+fn find_visitor_data_recursive(root: &Value) -> Option<String> {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            Value::String(s) if looks_like_visitor_data(s) => return Some(s.clone()),
+            Value::Array(arr) => {
+                for item in arr.iter().rev() {
+                    stack.push(item);
+                }
+            }
+            Value::Object(map) => {
+                for item in map.values().rev() {
+                    stack.push(item);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn diagnose_player_miss(resp: &Value) -> String {
+    let playability = resp.get("playabilityStatus");
+    let status = playability
+        .and_then(|s| s.get("status"))
+        .and_then(Value::as_str)
+        .unwrap_or("<missing>");
+    if status != "OK" {
+        let reason = playability
+            .and_then(|s| s.get("reason"))
+            .and_then(Value::as_str)
+            .unwrap_or("none");
+        return format!("playabilityStatus={status} ({reason})");
+    }
+
+    let Some(formats) = resp
+        .get("streamingData")
+        .and_then(|sd| sd.get("adaptiveFormats"))
+        .and_then(Value::as_array)
+    else {
+        return "missing streamingData.adaptiveFormats".to_owned();
+    };
+
+    let mut audio_total = 0usize;
+    let mut mp4a_direct = 0usize;
+    let mut mp4a_cipher = 0usize;
+    let mut other_audio_direct = 0usize;
+    for fmt in formats {
+        let mime = fmt.get("mimeType").and_then(Value::as_str).unwrap_or("");
+        if !mime.starts_with("audio/") {
+            continue;
+        }
+        audio_total += 1;
+        let has_url = fmt
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(|u| !u.trim().is_empty());
+        let has_cipher = fmt.get("signatureCipher").is_some() || fmt.get("cipher").is_some();
+        let is_mp4a = mime.contains("audio/mp4") && mime.contains("mp4a");
+        if is_mp4a {
+            if has_url {
+                mp4a_direct += 1;
+            } else if has_cipher {
+                mp4a_cipher += 1;
+            }
+        } else if has_url {
+            other_audio_direct += 1;
+        }
+    }
+
+    format!(
+        "no usable direct mp4a (audio_total={audio_total}, mp4a_direct={mp4a_direct}, mp4a_cipher={mp4a_cipher}, other_audio_direct={other_audio_direct})"
+    )
 }
 
 fn extract_tracks(root: &Value, renderer_key: &str, limit: usize) -> Vec<Track> {
@@ -595,5 +833,23 @@ mod tests {
         assert_eq!(tracks[0].id, "aaaaaaaaaaa");
         assert_eq!(tracks[0].channel, "Artist A");
         assert_eq!(tracks[0].duration_secs, Some(185));
+    }
+
+    #[test]
+    fn parses_sw_js_data_visitor_token() {
+        let payload = ")]}'\n[[null,null,[[[null,null,null,null,null,null,null,null,null,null,null,null,null,\"CgtlbmN5dF90ZXN0MTIzNCiAgAA%3D%3D\"]]]]]";
+        assert!(parse_sw_js_visitor_data(payload).is_none());
+
+        let valid_direct = ")]}'\n[[null,null,[[[null,null,null,null,null,null,null,null,null,null,null,null,null,\"CgtlbmN5dF90ZXN0MTIzNBo\"]]]]]";
+        assert_eq!(
+            parse_sw_js_visitor_data(valid_direct).as_deref(),
+            Some("CgtlbmN5dF90ZXN0MTIzNBo")
+        );
+
+        let fallback = ")]}'\n[[\"other\", {\"nested\": \"CgtGYWxsYmFja1Zpc2l0b3Ix\"}]]";
+        assert_eq!(
+            parse_sw_js_visitor_data(fallback).as_deref(),
+            Some("CgtGYWxsYmFja1Zpc2l0b3Ix")
+        );
     }
 }

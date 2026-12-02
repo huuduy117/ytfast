@@ -1,10 +1,12 @@
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Instant;
 
 use reqwest::blocking::Client;
 use reqwest::header::{CONTENT_RANGE, RANGE, USER_AGENT};
 use symphonia::core::io::MediaSource;
+use tracing::debug;
 
 /// Fetch audio in 256 KiB HTTP Range chunks so playback stays under ~512 KiB RAM.
 const CHUNK_SIZE: usize = 256 * 1024;
@@ -21,9 +23,12 @@ pub struct HttpRangeSource {
     chunk: Vec<u8>,
     cancel: Arc<AtomicBool>,
     forbidden: Arc<AtomicBool>,
+    range_requests: Arc<AtomicUsize>,
+    seekable_enabled: Arc<AtomicBool>,
 }
 
 impl HttpRangeSource {
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         client: Client,
         url: String,
@@ -31,6 +36,8 @@ impl HttpRangeSource {
         user_agent: Option<String>,
         cancel: Arc<AtomicBool>,
         forbidden: Arc<AtomicBool>,
+        range_requests: Arc<AtomicUsize>,
+        seekable_enabled: Arc<AtomicBool>,
     ) -> io::Result<Self> {
         let mut src = Self {
             client,
@@ -42,10 +49,41 @@ impl HttpRangeSource {
             chunk: Vec::new(),
             cancel,
             forbidden,
+            range_requests,
+            seekable_enabled,
         };
         // Prime the first chunk so total_len is known before symphonia probes the container.
-        src.fetch_chunk(0)?;
-        Ok(src)
+        let t0 = Instant::now();
+        match src.fetch_chunk(0) {
+            Ok(()) => {
+                debug!(
+                    first_chunk_ms = t0.elapsed().as_millis() as u64,
+                    bytes = src.chunk.len(),
+                    total_len = ?src.total_len,
+                    has_custom_ua = src.user_agent.is_some(),
+                    "timing: googlevideo first range chunk"
+                );
+                Ok(src)
+            }
+            Err(e) => {
+                let first_chunk_ms = t0.elapsed().as_millis() as u64;
+                if src.forbidden.load(Ordering::Relaxed) {
+                    debug!(
+                        first_chunk_ms,
+                        status = 403,
+                        has_custom_ua = src.user_agent.is_some(),
+                        "timing: googlevideo byte-0 403 (StreamExpired)"
+                    );
+                } else {
+                    debug!(
+                        first_chunk_ms,
+                        err = %e,
+                        "timing: googlevideo first range chunk failed"
+                    );
+                }
+                Err(e)
+            }
+        }
     }
 
     fn fetch_chunk(&mut self, offset: u64) -> io::Result<()> {
@@ -75,6 +113,7 @@ impl HttpRangeSource {
             if let Some(ua) = &self.user_agent {
                 req = req.header(USER_AGENT, ua);
             }
+            self.range_requests.fetch_add(1, Ordering::Relaxed);
             match req.send() {
                 Ok(resp) => {
                     let status = resp.status();
@@ -188,7 +227,7 @@ impl Seek for HttpRangeSource {
 
 impl MediaSource for HttpRangeSource {
     fn is_seekable(&self) -> bool {
-        self.total_len.is_some()
+        self.seekable_enabled.load(Ordering::Acquire) && self.total_len.is_some()
     }
 
     fn byte_len(&self) -> Option<u64> {
@@ -204,5 +243,26 @@ mod tests {
     fn parses_content_range_header() {
         assert_eq!(parse_content_range_total("bytes 0-262143/4194304"), Some(4_194_304));
         assert_eq!(parse_content_range_total("bytes 0-100/*"), None);
+    }
+
+    #[test]
+    fn is_seekable_tracks_seekable_enabled_flag() {
+        let seekable_enabled = Arc::new(AtomicBool::new(false));
+        let src = HttpRangeSource {
+            client: Client::new(),
+            url: "https://example.com/audio.m4a".into(),
+            user_agent: None,
+            pos: 0,
+            total_len: Some(1_048_576),
+            chunk_start: 0,
+            chunk: Vec::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            forbidden: Arc::new(AtomicBool::new(false)),
+            range_requests: Arc::new(AtomicUsize::new(0)),
+            seekable_enabled: seekable_enabled.clone(),
+        };
+        assert!(!src.is_seekable());
+        seekable_enabled.store(true, Ordering::Release);
+        assert!(src.is_seekable());
     }
 }

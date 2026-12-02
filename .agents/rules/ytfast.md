@@ -26,13 +26,13 @@ Native Rust desktop YouTube audio player & Winamp-style mini-deck built for mini
   - `db.rs` — SQLite `LibraryDb` (`library.db`: Liked Songs, Play History, Local Playlists, and persistent unexpired `stream_cache`).
   - `settings.rs` — `AppDirs` (`YTFAST_DATA_DIR`, portable `ytfast-data/`, OS data dir) & atomic `settings.json` persistence.
 - `crates/ytfast-youtube/src/`
-  - `lib.rs` — `YouTubeService` facade coordinating InnerTube `/player` & `/browse` fast paths, `yt-dlp` fallback, singleflight deduplication (`InFlightGuard`), and URL expiry cache.
-  - `innertube.rs` — Fast YouTube InnerTube `/search`, `/next` (related), `/player` (direct M4A stream resolution), and `/browse` (playlists).
+  - `lib.rs` — `YouTubeService` facade coordinating InnerTube `/player` & `/browse` fast paths, consecutive-`403` circuit breaker, `yt-dlp` fallback, singleflight deduplication (`InFlightGuard`), and URL expiry cache.
+  - `innertube.rs` — Fast YouTube InnerTube `/search`, `/next` (related), `/player` (`VISIONOS` direct M4A with session `visitorData` bootstrap via `/visitor_id` + `sw.js_data` fallback), and `/browse` (playlists).
   - `ytdlp.rs` — Lean fallback M4A/AAC stream & playlist resolver (`kill_on_drop(true)`) + official GitHub `yt-dlp` SHA-256 verified downloader/updater.
   - `cache.rs` — Stream URL expiry parser & bounded in-memory cache with safety margin.
 - `crates/ytfast-audio/src/`
-  - `engine.rs` — Dedicated `ytfast-audio` decode thread, lock-free-depth `OutputRing`, `LinearResampler`, `cpal` 100 ms stream, `AudioCommand`/`AudioEvent`.
-  - `stream.rs` — Seekable 256 KiB HTTP Range `MediaSource` with optional forwarded `User-Agent` and byte-0/mid-stream `403` expiry flagging.
+  - `engine.rs` — Dedicated `ytfast-audio` decode thread, lock-free-depth `OutputRing`, `LinearResampler`, `cpal` 100 ms stream, 1-chunk probe gating (`seekable_enabled`), `AudioCommand`/`AudioEvent`.
+  - `stream.rs` — Seekable 256 KiB HTTP Range `MediaSource` with dynamic `seekable_enabled` for 1-chunk `symphonia` probe, optional forwarded `User-Agent`, and byte-0/mid-stream `403` expiry flagging.
   - `eq.rs` — 10-band peaking biquad `EqProcessor` (compacted active bands, flat passthrough, stereo balance, mono downmix).
   - `limiter.rs` — 8 ms `LookaheadLimiter` preventing EQ-boost clipping.
   - `vis.rs` — Lock-free `SpectrumTap` (precomputed 128-pt Hann FFT, 16 bars + peak hold + 64-pt oscilloscope).

@@ -4,8 +4,9 @@ pub mod ytdlp;
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use reqwest::Client;
@@ -26,6 +27,7 @@ pub struct YouTubeService {
     ytdlp: YtDlp,
     cache: Arc<StreamCache>,
     in_flight: Arc<InFlightMap>,
+    innertube_403_streak: Arc<AtomicU32>,
 }
 
 struct InFlightGuard {
@@ -59,7 +61,36 @@ impl YouTubeService {
             ytdlp: YtDlp::new(data_dir),
             cache: Arc::new(StreamCache::default()),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
+            innertube_403_streak: Arc::new(AtomicU32::new(0)),
         })
+    }
+
+    pub fn has_custom_ua(&self, video_id: &str) -> bool {
+        self.cache
+            .get(video_id)
+            .is_some_and(|s| s.user_agent.is_some())
+    }
+
+    pub fn report_stream_403(&self, had_custom_ua: bool) {
+        if had_custom_ua {
+            let streak = self.innertube_403_streak.fetch_add(1, Ordering::Relaxed) + 1;
+            if streak >= 2 {
+                warn!(
+                    streak,
+                    "InnerTube stream 403 circuit breaker opened; using yt-dlp directly"
+                );
+            }
+        }
+    }
+
+    pub fn report_stream_ok(&self) {
+        if self.innertube_403_streak.load(Ordering::Relaxed) > 0 {
+            self.innertube_403_streak.store(0, Ordering::Relaxed);
+        }
+    }
+
+    pub async fn warm_visitor_data(&self) {
+        let _ = self.innertube.ensure_visitor_data().await;
     }
 
     pub fn seed_cache(&self, streams: impl IntoIterator<Item = ResolvedStream>) {
@@ -126,8 +157,14 @@ impl YouTubeService {
         video_id: &str,
         force_ytdlp: bool,
     ) -> Result<(ResolvedStream, bool)> {
+        let total_start = Instant::now();
         loop {
             if !force_ytdlp && let Some(cached) = self.cache.get(video_id) {
+                debug!(
+                    video_id,
+                    total_ms = total_start.elapsed().as_millis() as u64,
+                    "timing: resolve_audio_stream cache_hit"
+                );
                 return Ok((cached, false));
             }
 
@@ -152,8 +189,17 @@ impl YouTubeService {
             }
 
             if let Some(mut rx) = subscriber {
+                let wait_start = Instant::now();
                 match rx.recv().await {
-                    Ok(Ok(stream)) => return Ok((stream, false)),
+                    Ok(Ok(stream)) => {
+                        debug!(
+                            video_id,
+                            wait_ms = wait_start.elapsed().as_millis() as u64,
+                            total_ms = total_start.elapsed().as_millis() as u64,
+                            "timing: resolve_audio_stream joined_inflight"
+                        );
+                        return Ok((stream, false));
+                    }
                     Ok(Err(msg)) => return Err(anyhow!(msg)),
                     Err(_) => continue,
                 }
@@ -161,13 +207,65 @@ impl YouTubeService {
 
             let result = if force_ytdlp {
                 self.cache.remove(video_id);
-                self.ytdlp.resolve_audio(video_id).await
+                let ytdlp_start = Instant::now();
+                let res = self.ytdlp.resolve_audio(video_id).await;
+                debug!(
+                    video_id,
+                    source = "yt-dlp",
+                    force_ytdlp = true,
+                    ytdlp_ms = ytdlp_start.elapsed().as_millis() as u64,
+                    total_ms = total_start.elapsed().as_millis() as u64,
+                    ok = res.is_ok(),
+                    "timing: resolve_audio_stream done"
+                );
+                res
+            } else if self.innertube_403_streak.load(Ordering::Relaxed) >= 2 {
+                let ytdlp_start = Instant::now();
+                let res = self.ytdlp.resolve_audio(video_id).await;
+                debug!(
+                    video_id,
+                    source = "yt-dlp",
+                    innertube_circuit_open = true,
+                    ytdlp_ms = ytdlp_start.elapsed().as_millis() as u64,
+                    total_ms = total_start.elapsed().as_millis() as u64,
+                    ok = res.is_ok(),
+                    "timing: resolve_audio_stream done"
+                );
+                res
             } else {
+                let it_start = Instant::now();
                 match self.innertube.player(video_id).await {
-                    Ok(resolved) => Ok(resolved),
+                    Ok(resolved) => {
+                        debug!(
+                            video_id,
+                            source = "innertube",
+                            innertube_ms = it_start.elapsed().as_millis() as u64,
+                            total_ms = total_start.elapsed().as_millis() as u64,
+                            "timing: resolve_audio_stream done"
+                        );
+                        Ok(resolved)
+                    }
                     Err(e) => {
-                        debug!(%video_id, "InnerTube player failed ({e}), falling back to yt-dlp");
-                        self.ytdlp.resolve_audio(video_id).await
+                        let innertube_ms = it_start.elapsed().as_millis() as u64;
+                        debug!(
+                            video_id,
+                            innertube_ms,
+                            reason = %e,
+                            "timing: innertube /player fallback -> yt-dlp"
+                        );
+                        let ytdlp_start = Instant::now();
+                        let res = self.ytdlp.resolve_audio(video_id).await;
+                        debug!(
+                            video_id,
+                            source = "yt-dlp",
+                            force_ytdlp = false,
+                            innertube_ms,
+                            ytdlp_ms = ytdlp_start.elapsed().as_millis() as u64,
+                            total_ms = total_start.elapsed().as_millis() as u64,
+                            ok = res.is_ok(),
+                            "timing: resolve_audio_stream done"
+                        );
+                        res
                     }
                 }
             };

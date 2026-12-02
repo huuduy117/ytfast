@@ -155,18 +155,23 @@ Removed `ViewportCommand::Visible(false)` / `SW_HIDE` completely from the close-
 
 ## 6. Track-Start, Playlist-Open & Next-Track Latency Optimization
 
-1. **InnerTube `/player` & `/browse` Fast Paths + Lean `yt-dlp` Fallback (`crates/ytfast-youtube`)**:
-   - Added `InnerTubeClient::player` (`ANDROID_VR` -> `IOS` profiles, 6s timeout) to resolve direct unencrypted `audio/mp4` (`mp4a`) streams in ~150–400 ms without spawning `yt-dlp.exe`, and `InnerTubeClient::playlist` via `/youtubei/v1/browse` (8s timeout) for fast playlist loading.
-   - Automatic fallback to `yt-dlp` with lean flags (`--no-check-formats`, `--no-cache-dir`, `--socket-timeout 15`, `--extractor-args youtube:skip=hls,dash,translated_subs`, `filesize_approx` fallback) and `kill_on_drop(true)`.
-   - Added `InFlightGuard` singleflight deduplication (`broadcast::channel`) in `YouTubeService::resolve_audio_stream_opts` so an interactive `PlayTrack` joins an active `Prefetch` for the same `video_id`.
-2. **Immediate 2-Track Background Prefetch (`ytfast-core`, `ytfast-app`)**:
+1. **InnerTube `/player` (`VISIONOS` + `visitorData`) & `/browse` Fast Paths + Lean `yt-dlp` Fallback (`crates/ytfast-youtube`)**:
+   - Added `InnerTubeClient::player` using the `VISIONOS` client profile (6s timeout) with an anonymous `visitorData` session bootstrap (`POST /youtubei/v1/visitor_id` -> `GET /sw.js_data` fallback, plus passive `responseContext.visitorData` capture and startup pre-warm), resolving direct unencrypted `audio/mp4` (`mp4a`) streams in **~93–113 ms** without spawning `yt-dlp.exe`.
+   - Added `InnerTubeClient::playlist` via `/youtubei/v1/browse` (8s timeout) for fast playlist loading.
+   - Automatic fallback to `yt-dlp` with lean flags (`--no-check-formats`, `--no-cache-dir`, `--socket-timeout 15`, `--extractor-args youtube:player_client=visionos,web;skip=hls,dash,translated_subs`, `filesize_approx` fallback) and `kill_on_drop(true)`.
+   - Added `InFlightGuard` singleflight deduplication (`broadcast::channel`) in `YouTubeService::resolve_audio_stream_opts` so an interactive `PlayTrack` joins an active `Prefetch` for the same `video_id`, plus a consecutive-`403` circuit breaker (`innertube_403_streak`) and startup purge of broken `IOS` cache rows.
+2. **Symphonia 1-Chunk Fast Probe (`crates/ytfast-audio`)**:
+   - Profiling revealed `symphonia-format-isomp4` scans every top-level atom (`6–14` sequential HTTP Range requests, `134–420 ms`) whenever `MediaSource::is_seekable()` returns `true` during `IsoMp4Reader::try_new()`.
+   - Gated `HttpRangeSource::is_seekable()` behind `seekable_enabled: Arc<AtomicBool>` (`false` during `get_probe().format(...)`, flipped to `true` immediately after, with a seekable retry fallback for rare non-faststart MP4s), cutting container probe to **`1` HTTP Range request (`0 ms` probe overhead)** while keeping full seeking intact.
+3. **Immediate 2-Track Background Prefetch (`ytfast-core`, `ytfast-app`)**:
    - Added `PlayQueue::peek_upcoming(2)` and replaced the `<= 25s` remaining gate with `prefetch_upcoming()` (`BackendCommand::PrefetchBatch`, bounded by a 2-permit Tokio `Semaphore`) triggered immediately upon `TrackMetadata`, `RelatedLoaded`, queue edits (`PlayNext`/`Enqueue`/`RemoveFromQueue`/`ClearQueue`), and `AudioEvent::PrefetchHint` (long-track safety net).
-3. **Rapid-Skip Request Cancellation (`crates/ytfast-app/src/backend.rs`)**:
+4. **Rapid-Skip Request Cancellation (`crates/ytfast-app/src/backend.rs`)**:
    - Switched `latest_play_gen` to `AtomicU64`, tracked `active_play_task` and `active_prefetch_tasks`, aborted superseded `OpenLink`/`PlayTrack` tasks (terminating orphaned `yt-dlp.exe` children via `kill_on_drop(true)`), aborted obsolete prefetches, and gated both `Ok` and `Err` emissions on the current generation.
-4. **Connection Pooling, Byte-0 `403` Recovery & SQLite `stream_cache` Persistence**:
+5. **Connection Pooling, Byte-0 `403` Recovery, SQLite `stream_cache`, & Debug Timing**:
    - Configured `connect_timeout(5s)`, `tcp_keepalive(30s)`, `pool_idle_timeout(90s)`, and `pool_max_idle_per_host(8)` on both `reqwest` clients.
    - Forwarded optional InnerTube `User-Agent` into `HttpRangeSource` and updated `AudioEngine::open_track` so byte-0 `403` emits `AudioEvent::StreamExpired` (triggering 1 `force_refresh` via `yt-dlp`, guarded by `expired_retry_video_id` in `app.rs`).
    - Added SQLite `stream_cache` in `LibraryDb` (`library.db`): seeds `StreamCache` at startup (pruning expired entries), persists new resolutions via `spawn_blocking`, and deletes invalidated URLs on refresh.
+   - Added `RUST_LOG=debug` per-stage millisecond timing instrumentation across resolution, first range chunk, probe, and first decoded audio packet.
 
 ---
 
@@ -180,6 +185,7 @@ Removed `ViewportCommand::Visible(false)` / `SW_HIDE` completely from the close-
 | Audio decode thread wakeup rate | ~83 Hz (`sleep(12 ms)`) | **~6–10 Hz** (`recv_timeout` + hysteresis) |
 | Audio decode heap allocations | 3 allocs/packet (~140/sec) | **0 allocs/packet** |
 | FFT overhead outside active Mini Visualizer | ~47 FFT/sec + `128×cos()` per packet | **0% (fully bypassed)** |
-| Uncached track-start / playlist-open | `yt-dlp.exe` cold start (~1.5–4s per video, double cold start on playlist) | **Direct InnerTube `/player` & `/browse` fast path (~150–400 ms) + `yt-dlp` fallback + SQLite `stream_cache`** |
-| Early "Next" / rapid skipping | Missed cache until `<= 25s` left; spawned parallel stale resolutions | **Immediate 2-track prefetch + singleflight + `JoinHandle::abort()` & `kill_on_drop(true)`** |
-| Automated test coverage | 16 unit tests | **23 unit tests + 3 live Win32 E2E tests (including CPU spin guard)** |
+| Cold uncached track start | **~4,539 ms** (`yt-dlp.exe` + 14-req probe) | **154–180 ms** (`95–98 ms` `VISIONOS` `/player` + `55–84 ms` 1-chunk HTTP/decode; **~25–29× faster**) |
+| Prefetched "Next" track start | **~3,644 ms** (missed cache until `<= 25s` left) | **45–70 ms** (`0 ms` cache hit + `45–69 ms` 1-chunk HTTP + `0 ms` probe; **~52–81× faster**) |
+| Cached track container probe | **134–420 ms** (`6–14` HTTP Range requests) | **0 ms** (`1` HTTP Range request) |
+| Automated test coverage | 16 unit tests | **25 unit tests + 3 live Win32 E2E tests (including CPU spin guard)** |

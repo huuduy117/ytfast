@@ -142,7 +142,7 @@ impl YtDlp {
                 "--socket-timeout",
                 "15",
                 "--extractor-args",
-                "youtube:skip=hls,dash,translated_subs",
+                "youtube:player_client=visionos,web;skip=hls,dash,translated_subs",
                 "-f",
                 AUDIO_FORMAT_SELECTOR,
                 "--dump-single-json",

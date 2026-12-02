@@ -96,7 +96,11 @@ impl StreamCache {
                 if map.len() >= 256 {
                     break;
                 }
-                if stream.is_fresh_at(now) {
+                let is_broken_ios = stream
+                    .user_agent
+                    .as_deref()
+                    .is_some_and(|ua| ua.starts_with("com.google.ios.youtube/"));
+                if !is_broken_ios && stream.is_fresh_at(now) {
                     map.insert(stream.track.id.clone(), stream);
                 }
             }

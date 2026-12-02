@@ -15,7 +15,7 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use ytfast_core::{EqSettings, PlaybackPhase, PlaybackSnapshot};
 
 use crate::eq::EqProcessor;
@@ -339,6 +339,9 @@ struct ActiveTrack {
     resampler: LinearResampler,
     eof: bool,
     prefetch_notified: bool,
+    open_started_at: Instant,
+    range_requests: Arc<AtomicUsize>,
+    first_packet_logged: bool,
 }
 
 fn run_audio_thread(
@@ -536,6 +539,8 @@ fn run_audio_thread(
                     }
                     let out_rate = output.as_ref().map(|o| o.sample_rate).unwrap_or(48_000);
                     let forbidden = Arc::new(AtomicBool::new(false));
+                    let open_started_at = Instant::now();
+                    let range_requests = Arc::new(AtomicUsize::new(0));
 
                     match open_track(
                         http.clone(),
@@ -548,6 +553,8 @@ fn run_audio_thread(
                         out_rate,
                         cancel_flag.clone(),
                         forbidden.clone(),
+                        open_started_at,
+                        range_requests,
                     ) {
                         Ok(track) => {
                             active = Some(track);
@@ -562,6 +569,11 @@ fn run_audio_thread(
                                 continue;
                             }
                             if forbidden.load(Ordering::Relaxed) {
+                                debug!(
+                                    video_id,
+                                    elapsed_ms = open_started_at.elapsed().as_millis() as u64,
+                                    "timing: open_track byte-0 403 -> StreamExpired"
+                                );
                                 phase = PlaybackPhase::Loading;
                                 if let Some(out) = &mut output {
                                     out.pause();
@@ -688,6 +700,17 @@ fn run_audio_thread(
                         limiter.process_stereo(&mut resample_buf);
                         ring.push_stereo(&resample_buf);
 
+                        if !track.first_packet_logged {
+                            track.first_packet_logged = true;
+                            debug!(
+                                video_id = %track.video_id,
+                                first_audio_ms = track.open_started_at.elapsed().as_millis() as u64,
+                                range_reqs = track.range_requests.load(Ordering::Relaxed),
+                                frames,
+                                "timing: first decoded audio packet pushed to OutputRing"
+                            );
+                        }
+
                         track.position_secs += frames as f64 / f64::from(track.src_rate);
 
                         if !track.prefetch_notified {
@@ -774,29 +797,83 @@ fn open_track(
     out_rate: u32,
     cancel: Arc<AtomicBool>,
     forbidden: Arc<AtomicBool>,
+    open_started_at: Instant,
+    range_requests: Arc<AtomicUsize>,
 ) -> Result<ActiveTrack> {
+    // Keep `is_seekable() == false` only during symphonia's initial probe so IsoMp4Reader stops
+    // right after reading ftyp+moov+sidx instead of scanning every mdat/moof atom to EOF.
+    let seekable_enabled = Arc::new(AtomicBool::new(false));
+    let http_start = Instant::now();
     let source = HttpRangeSource::open(
-        http,
-        url,
+        http.clone(),
+        url.clone(),
         content_length,
-        user_agent,
-        cancel,
+        user_agent.clone(),
+        cancel.clone(),
         forbidden.clone(),
+        range_requests.clone(),
+        seekable_enabled.clone(),
     )?;
+    let mut open_http_ms = http_start.elapsed().as_millis() as u64;
     let mss = MediaSourceStream::new(Box::new(source), Default::default());
 
     let mut hint = Hint::new();
     hint.with_extension("m4a");
 
-    let probed = symphonia::default::get_probe().format(
+    let format_opts = FormatOptions {
+        enable_gapless: true,
+        ..Default::default()
+    };
+
+    let probe_start = Instant::now();
+    let probed = match symphonia::default::get_probe().format(
         &hint,
         mss,
-        &FormatOptions {
-            enable_gapless: true,
-            ..Default::default()
-        },
+        &format_opts,
         &MetadataOptions::default(),
-    )?;
+    ) {
+        Ok(probed) => probed,
+        Err(first_err)
+            if !cancel.load(Ordering::Relaxed) && !forbidden.load(Ordering::Relaxed) =>
+        {
+            warn!(
+                video_id = %video_id,
+                "Fast non-seekable probe failed ({first_err}); retrying with seekable probe"
+            );
+            seekable_enabled.store(true, Ordering::Release);
+            let retry_http_start = Instant::now();
+            let retry_source = HttpRangeSource::open(
+                http,
+                url,
+                content_length,
+                user_agent,
+                cancel,
+                forbidden.clone(),
+                range_requests.clone(),
+                seekable_enabled.clone(),
+            )?;
+            open_http_ms += retry_http_start.elapsed().as_millis() as u64;
+            let retry_mss = MediaSourceStream::new(Box::new(retry_source), Default::default());
+            symphonia::default::get_probe().format(
+                &hint,
+                retry_mss,
+                &format_opts,
+                &MetadataOptions::default(),
+            )?
+        }
+        Err(err) => return Err(err.into()),
+    };
+    seekable_enabled.store(true, Ordering::Release);
+    let probe_ms = probe_start.elapsed().as_millis() as u64;
+    let probe_range_reqs = range_requests.load(Ordering::Relaxed);
+    debug!(
+        video_id = %video_id,
+        open_http_ms,
+        probe_ms,
+        probe_range_reqs,
+        open_track_ms = open_started_at.elapsed().as_millis() as u64,
+        "timing: open_track ready"
+    );
 
     let mut format = probed.format;
     let track = format
@@ -851,6 +928,9 @@ fn open_track(
         resampler: LinearResampler::new(src_rate, out_rate),
         eof: false,
         prefetch_notified: false,
+        open_started_at,
+        range_requests,
+        first_packet_logged: false,
     })
 }
 

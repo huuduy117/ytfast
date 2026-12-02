@@ -8,8 +8,8 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use ytfast_audio::{AudioCommand, AudioEngine, AudioEvent, SpectrumTap};
 use ytfast_core::{
-    AppDirs, CachedStreamRow, LibraryDb, LibrarySnapshot, PlaybackSnapshot, Settings, Track,
-    YouTubeLink,
+    AppDirs, CachedStreamRow, LibraryDb, LibrarySnapshot, PlaybackPhase, PlaybackSnapshot, Settings,
+    Track, YouTubeLink,
 };
 use ytfast_youtube::{EXPIRY_MARGIN_SECS, ResolvedStream, YouTubeService, YtDlpStatus, now_unix_secs};
 
@@ -144,13 +144,25 @@ impl Backend {
         if let Ok(guard) = db.lock() {
             let min_exp = now_unix_secs() + EXPIRY_MARGIN_SECS;
             if let Ok(rows) = guard.load_fresh_streams(min_exp, 256) {
-                yt.seed_cache(rows.into_iter().map(|r| ResolvedStream {
-                    track: r.track,
-                    url: r.url,
-                    content_length: r.content_length,
-                    user_agent: r.user_agent,
-                    expires_at_unix: r.expires_at_unix,
-                }));
+                let mut valid = Vec::with_capacity(rows.len());
+                for r in rows {
+                    let is_broken_ios = r
+                        .user_agent
+                        .as_deref()
+                        .is_some_and(|ua| ua.starts_with("com.google.ios.youtube/"));
+                    if is_broken_ios {
+                        let _ = guard.delete_cached_stream(&r.track.id);
+                    } else {
+                        valid.push(ResolvedStream {
+                            track: r.track,
+                            url: r.url,
+                            content_length: r.content_length,
+                            user_agent: r.user_agent,
+                            expires_at_unix: r.expires_at_unix,
+                        });
+                    }
+                }
+                yt.seed_cache(valid);
             }
         }
         let (event_tx, event_rx) = mpsc::channel();
@@ -158,7 +170,7 @@ impl Backend {
 
         let ui_visible = Arc::new(AtomicBool::new(true));
 
-        // Check yt-dlp availability asynchronously on startup without blocking UI.
+        // Check yt-dlp availability and pre-warm InnerTube visitorData asynchronously on startup.
         {
             let yt = yt.clone();
             let tx = event_tx.clone();
@@ -170,11 +182,24 @@ impl Backend {
                 repaint_if_visible(&ctx, &vis);
             });
         }
+        {
+            let yt = yt.clone();
+            runtime.spawn(async move {
+                yt.warm_visitor_data().await;
+            });
+        }
 
         let audio_event_tx = event_tx.clone();
         let audio_ctx = ctx.clone();
         let cb_ui_visible = ui_visible.clone();
+        let yt_cb = yt.clone();
         let audio = Arc::new(AudioEngine::spawn(move |ev| {
+            if let AudioEvent::Snapshot(ref s) = ev
+                && s.phase == PlaybackPhase::Playing
+                && s.position_secs >= 2.0
+            {
+                yt_cb.report_stream_ok();
+            }
             // Progress snapshots only repaint when the window is visible (0% GPU while hidden/minimized).
             // Lifecycle transitions (PrefetchHint, TrackFinished, StreamExpired, Error) wake even
             // while hidden so prefetch, autoplay, and 403 recovery keep music going during games.
@@ -497,6 +522,7 @@ impl Backend {
                         let latest_gen = latest_play_gen.clone();
                         active_play_task = Some(tokio::spawn(async move {
                             if force_refresh {
+                                yt.report_stream_403(yt.has_custom_ua(&track.id));
                                 yt.invalidate_stream(&track.id);
                                 delete_cached_stream(&db, track.id.clone());
                             }
