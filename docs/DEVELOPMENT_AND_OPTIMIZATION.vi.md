@@ -191,6 +191,7 @@ Thay vì tiếp tục vá víu xung quanh `SW_HIDE`, loại bỏ hoàn toàn `Vi
 5. **Kích Thước Mini-Player Chính Xác & Thoát Fullscreen/Maximized (`ui/theme.rs`, `ui/mini_player.rs`, `ui/eq_panel.rs`, `app.rs`)**:
    - Tập trung hằng số chiều cao mini-player trong `ui/theme.rs` (`MINI_BASE_HEIGHT = 192.0`, `MINI_EQ_HEIGHT = 128.0`, `MINI_PL_HEIGHT = 148.0`, `MINI_SHADE_HEIGHT = 44.0`) và chỉnh `fader_column` compact (`fader_h + 16.0`), triệt tiêu cắt mép dưới ở mọi tổ hợp ngăn `EQ`/`PL` và đồng bộ `MinInnerSize` + `InnerSize` qua `mini_player::window_size`.
    - `sync_window_chrome` thoát `Fullscreen(false)` / `Maximized(false)` khi vào Mini Player, áp dụng lại kích thước mục tiêu tối đa 3 frame qua `pending_mini_resize` nếu `winit` hoãn resize trong frame đầu (không polling khi rảnh), và khôi phục trạng thái maximized/fullscreen trước đó khi quay lại cửa sổ chính.
+   - Mở rộng vùng bấm nút thanh tiêu đề mini-player lên `26×24 px` (`MINI_TITLE_BTN_SIZE`, khoảng cách `4 px`) qua `theme::icon_button_sized` và giới hạn `ViewportCommand::StartDrag` vào vùng trống ngoài cụm nút/visualizer để tránh kéo nhầm cửa sổ khi bấm.
 
 ---
 

@@ -53,7 +53,9 @@ pub fn draw(
     egui::CentralPanel::default().frame(chassis).show(ctx, |ui| {
         ui.spacing_mut().item_spacing.y = theme::SPACE_XS;
 
-        // --- Hardware Title Bar (drag anywhere on empty bar to move window) ---
+        // --- Hardware Title Bar (drag only on non-button area to move window) ---
+        let mut buttons_left = f32::INFINITY;
+        let mut vis_rect: Option<Rect> = None;
         let title_bar = ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
 
@@ -72,10 +74,17 @@ pub fn draw(
 
             if shade_mode {
                 if vis_mode != VisualizerMode::Off {
-                    draw_visualizer(ui, vis, vis_mode, Vec2::new(48.0, 18.0), actions);
+                    vis_rect = Some(draw_visualizer(
+                        ui,
+                        vis,
+                        vis_mode,
+                        Vec2::new(48.0, 18.0),
+                        actions,
+                    ));
                 }
                 let title = track.map(|t| t.title.as_str()).unwrap_or("Ready");
-                let right_btns_w = 22.0 * 5.0 + 2.0 * 4.0 + 8.0;
+                let right_btns_w =
+                    theme::MINI_TITLE_BTN_SIZE.x * 5.0 + theme::MINI_TITLE_BTN_GAP * 4.0 + 8.0;
                 let text_w = (ui.available_width() - right_btns_w).max(48.0);
                 ui.add_sized(
                     [text_w, 18.0],
@@ -89,17 +98,17 @@ pub fn draw(
             }
 
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.spacing_mut().item_spacing.x = theme::MINI_TITLE_BTN_GAP;
 
-                if theme::icon_button(
+                let expand_resp = theme::icon_button_sized(
                     ui,
                     Icon::Expand,
-                    22.0,
+                    theme::MINI_TITLE_BTN_SIZE,
                     IconBtnStyle::Ghost,
                     "Return to main window (Ctrl+M)",
-                )
-                .clicked()
-                {
+                );
+                buttons_left = buttons_left.min(expand_resp.rect.left());
+                if expand_resp.clicked() {
                     actions.push(UiAction::ToggleMiniMode);
                 }
 
@@ -108,19 +117,19 @@ pub fn draw(
                 } else {
                     IconBtnStyle::Ghost
                 };
-                if theme::icon_button(
+                let shade_resp = theme::icon_button_sized(
                     ui,
                     Icon::Collapse,
-                    22.0,
+                    theme::MINI_TITLE_BTN_SIZE,
                     shade_style,
                     if shade_mode {
                         "Expand mini-player"
                     } else {
                         "Shade mode"
                     },
-                )
-                .clicked()
-                {
+                );
+                buttons_left = buttons_left.min(shade_resp.rect.left());
+                if shade_resp.clicked() {
                     actions.push(UiAction::ToggleShadeMode);
                 }
 
@@ -129,43 +138,82 @@ pub fn draw(
                 } else {
                     IconBtnStyle::Ghost
                 };
-                if theme::icon_button(ui, Icon::Pin, 22.0, pin_style, "Always on top").clicked() {
+                let pin_resp = theme::icon_button_sized(
+                    ui,
+                    Icon::Pin,
+                    theme::MINI_TITLE_BTN_SIZE,
+                    pin_style,
+                    "Always on top",
+                );
+                buttons_left = buttons_left.min(pin_resp.rect.left());
+                if pin_resp.clicked() {
                     actions.push(UiAction::ToggleAlwaysOnTop);
                 }
 
                 if shade_mode {
-                    if theme::icon_button(ui, Icon::Next, 22.0, IconBtnStyle::Ghost, "Next")
-                        .clicked()
-                    {
+                    let next_resp = theme::icon_button_sized(
+                        ui,
+                        Icon::Next,
+                        theme::MINI_TITLE_BTN_SIZE,
+                        IconBtnStyle::Ghost,
+                        "Next",
+                    );
+                    buttons_left = buttons_left.min(next_resp.rect.left());
+                    if next_resp.clicked() {
                         actions.push(UiAction::NextTrack);
                     }
+
                     let play_icon = if snapshot.phase == PlaybackPhase::Playing {
                         Icon::Pause
                     } else {
                         Icon::Play
                     };
-                    if theme::icon_button(
+                    let play_resp = theme::icon_button_sized(
                         ui,
                         play_icon,
-                        22.0,
+                        theme::MINI_TITLE_BTN_SIZE,
                         IconBtnStyle::GhostLed,
                         "Play / Pause",
-                    )
-                    .clicked()
-                    {
+                    );
+                    buttons_left = buttons_left.min(play_resp.rect.left());
+                    if play_resp.clicked() {
                         actions.push(UiAction::TogglePlayPause);
                     }
                 }
             });
         });
 
-        let drag_resp = ui.interact(
-            title_bar.response.rect,
-            ui.id().with("winamp_drag"),
-            Sense::drag(),
-        );
-        if drag_resp.drag_started() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        let bar_rect = title_bar.response.rect;
+        let drag_right = (buttons_left - theme::SPACE_XS).clamp(bar_rect.left(), bar_rect.right());
+        let drag_slices: [Option<Rect>; 2] = if let Some(vr) = vis_rect {
+            [
+                Some(Rect::from_min_max(
+                    bar_rect.min,
+                    Pos2::new(vr.left().min(drag_right), bar_rect.max.y),
+                )),
+                Some(Rect::from_min_max(
+                    Pos2::new(vr.right().min(drag_right), bar_rect.min.y),
+                    Pos2::new(drag_right, bar_rect.max.y),
+                )),
+            ]
+        } else {
+            [
+                Some(Rect::from_min_max(
+                    bar_rect.min,
+                    Pos2::new(drag_right, bar_rect.max.y),
+                )),
+                None,
+            ]
+        };
+        for (i, slice) in drag_slices.into_iter().flatten().enumerate() {
+            if slice.width() > 4.0 {
+                let drag_resp = ui
+                    .interact(slice, ui.id().with(("winamp_drag", i)), Sense::drag())
+                    .on_hover_cursor(CursorIcon::Grab);
+                if drag_resp.drag_started() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+            }
         }
 
         if shade_mode {
@@ -501,7 +549,7 @@ fn draw_visualizer(
     mode: VisualizerMode,
     size: Vec2,
     actions: &mut Vec<UiAction>,
-) {
+) -> Rect {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let resp = resp
         .on_hover_cursor(CursorIcon::PointingHand)
@@ -586,6 +634,8 @@ fn draw_visualizer(
             }
         }
     }
+
+    rect
 }
 
 fn marquee_slice(text: &str, max_chars: usize, time_secs: f64) -> String {

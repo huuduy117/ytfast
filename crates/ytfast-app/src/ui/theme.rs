@@ -75,6 +75,8 @@ pub const MINI_BASE_HEIGHT: f32 = 192.0;
 pub const MINI_EQ_HEIGHT: f32 = 128.0;
 pub const MINI_PL_HEIGHT: f32 = 148.0;
 pub const MINI_SHADE_HEIGHT: f32 = 44.0;
+pub const MINI_TITLE_BTN_SIZE: Vec2 = Vec2::new(26.0, 24.0);
+pub const MINI_TITLE_BTN_GAP: f32 = SPACE_XS;
 
 pub const BREAKPOINT_COMPACT: f32 = 860.0;
 pub const BREAKPOINT_QUEUE_AUTO: f32 = 1040.0;
@@ -619,7 +621,7 @@ pub enum IconBtnStyle {
     GhostLed,
 }
 
-/// Renders a crisp vector icon button with smooth hover transition and pointer cursor.
+/// Renders a square crisp vector icon button with smooth hover transition and pointer cursor.
 pub fn icon_button(
     ui: &mut Ui,
     icon: Icon,
@@ -627,7 +629,18 @@ pub fn icon_button(
     style: IconBtnStyle,
     tooltip: &str,
 ) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    icon_button_sized(ui, icon, Vec2::splat(size), style, tooltip)
+}
+
+/// Renders a rectangular crisp vector icon button with smooth hover transition and pointer cursor.
+pub fn icon_button_sized(
+    ui: &mut Ui,
+    icon: Icon,
+    size: Vec2,
+    style: IconBtnStyle,
+    tooltip: &str,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let mut resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     if !tooltip.is_empty() {
         resp = resp.on_hover_text(tooltip);
@@ -679,7 +692,7 @@ pub fn icon_button(
             painter.rect_stroke(rect, radius, stroke, StrokeKind::Inside);
         }
 
-        let icon_side = (size * 0.52).clamp(11.0, 18.0);
+        let icon_side = (size.x.min(size.y) * 0.52).clamp(11.0, 18.0);
         let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_side));
         paint_icon(painter, icon_rect, icon, fg);
     }

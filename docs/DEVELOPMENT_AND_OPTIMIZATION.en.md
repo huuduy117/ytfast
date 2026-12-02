@@ -191,6 +191,7 @@ Removed `ViewportCommand::Visible(false)` / `SW_HIDE` completely from the close-
 5. **Mini-Player Height Budget & Fullscreen/Maximized Exit (`ui/theme.rs`, `ui/mini_player.rs`, `ui/eq_panel.rs`, `app.rs`)**:
    - Centralized exact mini-player dimensions in `ui/theme.rs` (`MINI_BASE_HEIGHT = 192.0`, `MINI_EQ_HEIGHT = 128.0`, `MINI_PL_HEIGHT = 148.0`, `MINI_SHADE_HEIGHT = 44.0`) and matched compact `fader_column` allocation (`fader_h + 16.0`), eliminating bottom clipping across all drawer combinations and synchronizing `MinInnerSize` + `InnerSize` via `mini_player::window_size`.
    - `sync_window_chrome` exits `Fullscreen(false)` / `Maximized(false)` when entering Mini Player, enforces target dimensions for up to 3 frames via `pending_mini_resize` when `winit` defers resize across mode exit (zero idle polling), and restores the previous maximized/fullscreen state when returning to the main window.
+   - Enlarged mini-player title-bar controls to `26×24 px` (`MINI_TITLE_BTN_SIZE`, `4 px` gap) via `theme::icon_button_sized` and restricted `ViewportCommand::StartDrag` to non-button/non-visualizer title-bar slices so clicks never trigger accidental drags.
 
 ---
 
