@@ -188,6 +188,9 @@ Removed `ViewportCommand::Visible(false)` / `SW_HIDE` completely from the close-
    - Clamped clipping strictly per zone, applied `.truncate()` + hover tooltips to Now Playing title/channel so title length never shifts the center transport/scrubber, and anchored Mute/EQ/Volume controls flush to the right edge.
 4. **Native Ellipsis Truncation & Zero-Clone Render Path (`ui/theme.rs`, `ui/sidebar.rs`, `ui/mini_player.rs`, `app.rs`)**:
    - Added `theme::paint_truncated_text` (`LayoutJob::simple_singleline` + `TextWrapping::truncate_at_width`) across nav, playlist, queue, and mini-queue rows, and removed per-frame `Vec<Track>`, `queue.current()`, and EQ band-label `String` allocations.
+5. **Mini-Player Height Budget & Fullscreen/Maximized Exit (`ui/theme.rs`, `ui/mini_player.rs`, `ui/eq_panel.rs`, `app.rs`)**:
+   - Centralized exact mini-player dimensions in `ui/theme.rs` (`MINI_BASE_HEIGHT = 192.0`, `MINI_EQ_HEIGHT = 128.0`, `MINI_PL_HEIGHT = 148.0`, `MINI_SHADE_HEIGHT = 44.0`) and matched compact `fader_column` allocation (`fader_h + 16.0`), eliminating bottom clipping across all drawer combinations and synchronizing `MinInnerSize` + `InnerSize` via `mini_player::window_size`.
+   - `sync_window_chrome` exits `Fullscreen(false)` / `Maximized(false)` when entering Mini Player, enforces target dimensions for up to 3 frames via `pending_mini_resize` when `winit` defers resize across mode exit (zero idle polling), and restores the previous maximized/fullscreen state when returning to the main window.
 
 ---
 

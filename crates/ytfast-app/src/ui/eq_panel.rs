@@ -286,7 +286,7 @@ pub fn draw_mini(ui: &mut Ui, eq: EqSettings, actions: &mut Vec<UiAction>) {
 
         // Thin divider between Preamp and bands
         let (div_rect, _) =
-            ui.allocate_exact_size(Vec2::new(6.0, fader_h + 14.0), Sense::hover());
+            ui.allocate_exact_size(Vec2::new(6.0, fader_h + 16.0), Sense::hover());
         let div_x = div_rect.center().x;
         ui.painter().line_segment(
             [
@@ -336,7 +336,7 @@ fn fader_column(
 ) -> bool {
     let mut changed = false;
     ui.allocate_ui_with_layout(
-        Vec2::new(col_w, fader_h + if compact { 14.0 } else { 34.0 }),
+        Vec2::new(col_w, fader_h + if compact { 16.0 } else { 34.0 }),
         egui::Layout::top_down(Align::Center),
         |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;

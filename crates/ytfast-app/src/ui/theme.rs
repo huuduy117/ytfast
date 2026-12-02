@@ -70,6 +70,12 @@ pub const SPACE_XL: f32 = 24.0;
 pub const MAIN_DEFAULT_SIZE: [f32; 2] = [1140.0, 680.0];
 pub const MAIN_MIN_SIZE: [f32; 2] = [640.0, 480.0];
 
+pub const MINI_WIDTH: f32 = 352.0;
+pub const MINI_BASE_HEIGHT: f32 = 192.0;
+pub const MINI_EQ_HEIGHT: f32 = 128.0;
+pub const MINI_PL_HEIGHT: f32 = 148.0;
+pub const MINI_SHADE_HEIGHT: f32 = 44.0;
+
 pub const BREAKPOINT_COMPACT: f32 = 860.0;
 pub const BREAKPOINT_QUEUE_AUTO: f32 = 1040.0;
 pub const BREAKPOINT_WIDE: f32 = 1300.0;

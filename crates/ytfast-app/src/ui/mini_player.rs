@@ -12,11 +12,9 @@ use ytfast_core::{
 use crate::ui::theme::{self, Icon, IconBtnStyle};
 use crate::ui::{UiAction, eq_panel};
 
-pub const MINI_WIDTH: f32 = 352.0;
-pub const MINI_BASE_HEIGHT: f32 = 172.0;
-pub const MINI_EQ_HEIGHT: f32 = 120.0;
-pub const MINI_PL_HEIGHT: f32 = 136.0;
-pub const MINI_SHADE_HEIGHT: f32 = 40.0;
+pub use crate::ui::theme::{
+    MINI_BASE_HEIGHT, MINI_EQ_HEIGHT, MINI_PL_HEIGHT, MINI_SHADE_HEIGHT, MINI_WIDTH,
+};
 
 pub fn window_size(shade: bool, show_eq: bool, show_pl: bool) -> [f32; 2] {
     if shade {

@@ -45,6 +45,11 @@ pub struct YtFastApp {
     last_tier: theme::LayoutTier,
     last_queue_auto_open: bool,
     last_main_size: [f32; 2],
+    last_main_maximized: bool,
+    last_main_fullscreen: bool,
+    was_maximized_before_mini: bool,
+    was_fullscreen_before_mini: bool,
+    pending_mini_resize: Option<([f32; 2], u8)>,
     mini_mode: bool,
     mini_show_eq: bool,
     mini_show_pl: bool,
@@ -100,6 +105,11 @@ impl YtFastApp {
             last_tier: theme::LayoutTier::Standard,
             last_queue_auto_open: true,
             last_main_size: theme::MAIN_DEFAULT_SIZE,
+            last_main_maximized: false,
+            last_main_fullscreen: false,
+            was_maximized_before_mini: false,
+            was_fullscreen_before_mini: false,
+            pending_mini_resize: None,
             mini_mode: false,
             mini_show_eq: false,
             mini_show_pl: false,
@@ -583,6 +593,26 @@ impl YtFastApp {
                     }
                 }
                 UiAction::ToggleMiniMode => {
+                    if !self.mini_mode {
+                        let (is_max, is_fs, is_min) = ctx.input(|i| {
+                            let vp = i.viewport();
+                            (
+                                vp.maximized.unwrap_or(false),
+                                vp.fullscreen.unwrap_or(false),
+                                vp.minimized.unwrap_or(false),
+                            )
+                        });
+                        self.was_maximized_before_mini = if is_min {
+                            self.last_main_maximized
+                        } else {
+                            is_max
+                        };
+                        self.was_fullscreen_before_mini = if is_min {
+                            self.last_main_fullscreen
+                        } else {
+                            is_fs
+                        };
+                    }
                     self.mini_mode = !self.mini_mode;
                     if !self.mini_mode {
                         self.shade_mode = false;
@@ -617,19 +647,19 @@ impl YtFastApp {
         self.platform.sync_media(self.queue.current(), &self.snapshot);
     }
 
-    fn sync_window_chrome(&self, ctx: &egui::Context) {
+    fn sync_window_chrome(&mut self, ctx: &egui::Context) {
         if self.mini_mode {
             let size = ui::mini_player::window_size(
                 self.shade_mode,
                 self.mini_show_eq,
                 self.mini_show_pl,
             );
+            let target = Vec2::from(size);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(
-                ui::mini_player::MINI_WIDTH,
-                ui::mini_player::MINI_SHADE_HEIGHT,
-            )));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::from(size)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(target));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target));
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                 if self.settings.always_on_top {
                     egui::WindowLevel::AlwaysOnTop
@@ -637,7 +667,23 @@ impl YtFastApp {
                     egui::WindowLevel::Normal
                 },
             ));
+            let needs_followup = ctx.input(|i| {
+                let vp = i.viewport();
+                let bad_state =
+                    vp.maximized.unwrap_or(false) || vp.fullscreen.unwrap_or(false);
+                let bad_size = vp.inner_rect.is_none_or(|r| {
+                    (r.width() - size[0]).abs() > 2.0 || (r.height() - size[1]).abs() > 2.0
+                });
+                bad_state || bad_size
+            });
+            if needs_followup {
+                self.pending_mini_resize = Some((size, 3));
+                ctx.request_repaint();
+            } else {
+                self.pending_mini_resize = None;
+            }
         } else {
+            self.pending_mini_resize = None;
             ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::from(
                 theme::MAIN_MIN_SIZE,
@@ -648,6 +694,13 @@ impl YtFastApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                 egui::WindowLevel::Normal,
             ));
+            if self.was_fullscreen_before_mini {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            } else if self.was_maximized_before_mini {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
+            self.was_fullscreen_before_mini = false;
+            self.was_maximized_before_mini = false;
         }
     }
 
@@ -1500,6 +1553,7 @@ impl eframe::App for YtFastApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             hide_to_tray_native(self.platform.main_hwnd());
             self.window_hidden = true;
+            self.pending_mini_resize = None;
             self.backend.set_ui_visible(false);
             self.backend.set_visualizer_active(false);
         }
@@ -1521,6 +1575,28 @@ impl eframe::App for YtFastApp {
             self.handle_shortcuts(ctx, &mut actions);
 
             if self.mini_mode {
+                if let Some((target_size, retries_left)) = self.pending_mini_resize {
+                    let settled = ctx.input(|i| {
+                        let vp = i.viewport();
+                        !vp.maximized.unwrap_or(false)
+                            && !vp.fullscreen.unwrap_or(false)
+                            && vp.inner_rect.is_some_and(|r| {
+                                (r.width() - target_size[0]).abs() <= 2.0
+                                    && (r.height() - target_size[1]).abs() <= 2.0
+                            })
+                    });
+                    if settled || retries_left == 0 {
+                        self.pending_mini_resize = None;
+                    } else {
+                        let target = Vec2::from(target_size);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(target));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target));
+                        self.pending_mini_resize = Some((target_size, retries_left - 1));
+                        ctx.request_repaint();
+                    }
+                }
                 let vis = self.backend.spectrum().snapshot();
                 ui::mini_player::draw(
                     ctx,
@@ -1537,7 +1613,20 @@ impl eframe::App for YtFastApp {
                     &mut actions,
                 );
             } else {
-                if let Some(rect) = ctx.input(|i| i.viewport().inner_rect)
+                self.pending_mini_resize = None;
+                let (inner_rect, is_max, is_fs) = ctx.input(|i| {
+                    let vp = i.viewport();
+                    (
+                        vp.inner_rect,
+                        vp.maximized.unwrap_or(false),
+                        vp.fullscreen.unwrap_or(false),
+                    )
+                });
+                self.last_main_maximized = is_max;
+                self.last_main_fullscreen = is_fs;
+                if !is_max
+                    && !is_fs
+                    && let Some(rect) = inner_rect
                     && rect.width() >= theme::MAIN_MIN_SIZE[0]
                     && rect.height() >= theme::MAIN_MIN_SIZE[1]
                 {

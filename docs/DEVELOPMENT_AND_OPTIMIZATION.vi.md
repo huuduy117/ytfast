@@ -188,6 +188,9 @@ Thay vì tiếp tục vá víu xung quanh `SW_HIDE`, loại bỏ hoàn toàn `Vi
    - Cắt clip theo từng vùng, bật `.truncate()` + tooltip cho tên bài hát/kênh để độ dài tiêu đề không làm lệch cụm nút phát/scrubber ở giữa, và neo cụm EQ/Mute/Volume sát mép phải.
 4. **Cắt Chữ Ellipsis Chuẩn & Render Không Cấp Phát (`ui/theme.rs`, `ui/sidebar.rs`, `ui/mini_player.rs`, `app.rs`)**:
    - Bổ sung `theme::paint_truncated_text` (`LayoutJob::simple_singleline` + `TextWrapping::truncate_at_width`) cho các hàng nav/playlist/queue/mini-queue và loại bỏ việc clone `Vec<Track>`, `queue.current()` và chuỗi nhãn tần số EQ mỗi frame.
+5. **Kích Thước Mini-Player Chính Xác & Thoát Fullscreen/Maximized (`ui/theme.rs`, `ui/mini_player.rs`, `ui/eq_panel.rs`, `app.rs`)**:
+   - Tập trung hằng số chiều cao mini-player trong `ui/theme.rs` (`MINI_BASE_HEIGHT = 192.0`, `MINI_EQ_HEIGHT = 128.0`, `MINI_PL_HEIGHT = 148.0`, `MINI_SHADE_HEIGHT = 44.0`) và chỉnh `fader_column` compact (`fader_h + 16.0`), triệt tiêu cắt mép dưới ở mọi tổ hợp ngăn `EQ`/`PL` và đồng bộ `MinInnerSize` + `InnerSize` qua `mini_player::window_size`.
+   - `sync_window_chrome` thoát `Fullscreen(false)` / `Maximized(false)` khi vào Mini Player, áp dụng lại kích thước mục tiêu tối đa 3 frame qua `pending_mini_resize` nếu `winit` hoãn resize trong frame đầu (không polling khi rảnh), và khôi phục trạng thái maximized/fullscreen trước đó khi quay lại cửa sổ chính.
 
 ---
 
