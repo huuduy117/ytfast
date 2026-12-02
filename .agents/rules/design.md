@@ -1,3 +1,11 @@
+---
+trigger: glob
+globs:
+  - "crates/ytfast-app/src/ui/**/*.rs"
+  - "crates/ytfast-app/src/app.rs"
+description: Modern egui + glow UI/UX design system and refactoring guidelines.
+---
+
 # UI/UX Design Skill: Modern Web-Grade Interfaces in Rust (`egui` + `glow`)
 
 ## Role & Aesthetic Goal

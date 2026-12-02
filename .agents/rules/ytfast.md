@@ -1,3 +1,8 @@
+---
+trigger: always_on
+description: Core architecture, stack versions, hard constraints, and git/workflow rules for the ytfast Rust desktop app.
+---
+
 # AGENTS.md — ytfast
 
 Native Rust desktop YouTube audio player & Winamp-style mini-deck built for minimal CPU/GPU/RAM overhead while gaming on Windows.
@@ -75,7 +80,7 @@ cargo run --release
 - **DO NOT** use `thread::sleep(...)` in the audio decode loop, lock `OutputRing::samples` just to check `queued_frames()` (use the `AtomicUsize`), or allocate inside the `cpal` audio callback.
 
 ### UI & Design System
-- **DO** consult `.agents/design.md` for detailed `egui` + `glow` UI/UX refactoring patterns and spacing rules.
+- **DO** consult `.agents/rules/design.md` for detailed `egui` + `glow` UI/UX refactoring patterns and spacing rules.
 - **DO** consume all colors, spacing (4px scale), typography, frames, and controls from `crates/ytfast-app/src/ui/theme.rs` (`BG_*`, `TEXT_*`, `ACCENT`, `icon_button`, `nav_row`, `scrubber`, `volume_slider`, `eq_fader`, `Icon`), keeping Winamp phosphor green strictly inside `theme::led`.
 - **DO NOT** inline hardcoded `Color32::from_rgb(...)`, raw ASCII/emoji control buttons, uppercase section labels, or `ui.separator()` after every track/queue row.
 
@@ -91,6 +96,6 @@ cargo run --release
   - Always run `cargo check --workspace --all-targets` (0 warnings on touched files).
   - Run `cargo test --workspace --lib --bins` after any logic, core, youtube, or audio changes.
   - Run `cargo test -p ytfast-app --test windows_tray_e2e -- --nocapture` whenever touching `platform/`, `backend.rs` wakeups, or `app.rs` window/tray lifecycle — verify `hidden_tray_window_does_not_spin_cpu` stays near `0 ms`.
-- **Automatic docs sync on commit:** Whenever the user asks to commit changes, automatically update relevant docs (`docs/DEVELOPMENT_AND_OPTIMIZATION.{en,vi}.md`, `.agents/AGENTS.md`, and `README.md` when architecture, optimizations, commands, or constraints change) and stage them in the same commit without waiting to be asked.
+- **Automatic docs sync on commit:** Whenever the user asks to commit changes, automatically update relevant docs (`docs/DEVELOPMENT_AND_OPTIMIZATION.{en,vi}.md`, `.agents/rules/ytfast.md`, and `README.md` when architecture, optimizations, commands, or constraints change) and stage them in the same commit without waiting to be asked.
 - **Git hygiene:** Inspect `git status -s` before staging; never commit generated `dist/`, `target/`, or `.vs/` artifacts, and never push without explicit user instruction.
   - **Commit style:** Always use **Conventional Commits** format (`<type>(<scope>): <summary>` — e.g. `feat`, `fix`, `perf`, `refactor`, `docs`, `test`, `chore`, `style`) for all commit messages.
