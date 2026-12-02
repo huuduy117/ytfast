@@ -1,6 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
 
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc as tokio_mpsc;
@@ -11,7 +10,7 @@ use ytfast_core::{
 };
 use ytfast_youtube::{YouTubeService, YtDlpStatus};
 
-use crate::platform::{post_hidden_flush, wake_ui};
+use crate::platform::wake_ui;
 
 const HISTORY_LIMIT: usize = 50;
 
@@ -87,12 +86,11 @@ pub enum BackendEvent {
 }
 
 pub struct Backend {
-    runtime: Runtime,
+    _runtime: Runtime,
     cmd_tx: tokio_mpsc::UnboundedSender<BackendCommand>,
     event_rx: mpsc::Receiver<BackendEvent>,
     audio: Arc<AudioEngine>,
     ui_visible: Arc<AtomicBool>,
-    main_hwnd: Option<isize>,
     spectrum: Arc<SpectrumTap>,
     pub initial_settings: Settings,
     pub initial_library: LibrarySnapshot,
@@ -492,12 +490,11 @@ impl Backend {
         });
 
         Ok(Self {
-            runtime,
+            _runtime: runtime,
             cmd_tx,
             event_rx,
             audio: audio_for_handle,
             ui_visible,
-            main_hwnd,
             spectrum,
             initial_settings,
             initial_library,
@@ -531,20 +528,5 @@ impl Backend {
 
     pub fn latest_audio_snapshot(&self) -> PlaybackSnapshot {
         self.audio.latest_snapshot()
-    }
-
-    /// Posts a `WM_SIZE` flush right after `ViewportCommand::Visible(false)` (plus a single
-    /// 60 ms follow-up if still hidden) so `eframe` clears any pending `repaint_when` left by
-    /// `ShowWindow(SW_HIDE)`'s `Focused(false)` / `CursorLeft` events and enters `ControlFlow::Wait`.
-    pub fn schedule_hidden_flush(&self) {
-        post_hidden_flush(self.main_hwnd, false);
-        let hwnd = self.main_hwnd;
-        let vis = self.ui_visible.clone();
-        self.runtime.spawn(async move {
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            if !vis.load(Ordering::Relaxed) {
-                post_hidden_flush(hwnd, true);
-            }
-        });
     }
 }

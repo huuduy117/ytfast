@@ -27,22 +27,99 @@ mod win32 {
     use std::ffi::c_void;
 
     pub const WM_PAINT: u32 = 0x000F;
-    pub const SW_SHOW: i32 = 5;
-    pub const RDW_VALIDATE: u32 = 0x0008;
-    pub const RDW_NOINTERNALPAINT: u32 = 0x0010;
+    pub const SW_MINIMIZE: i32 = 6;
+    pub const SW_RESTORE: i32 = 9;
+    pub const CLSCTX_INPROC_SERVER: u32 = 0x1;
+    pub const COINIT_APARTMENTTHREADED: u32 = 0x2;
+
+    #[repr(C)]
+    pub struct GUID {
+        pub data1: u32,
+        pub data2: u16,
+        pub data3: u16,
+        pub data4: [u8; 8],
+    }
+
+    pub const CLSID_TASKBAR_LIST: GUID = GUID {
+        data1: 0x56FD_F344,
+        data2: 0xFD6D,
+        data3: 0x11D0,
+        data4: [0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90],
+    };
+
+    pub const IID_ITASKBAR_LIST: GUID = GUID {
+        data1: 0x56FD_F342,
+        data2: 0xFD6D,
+        data3: 0x11D0,
+        data4: [0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90],
+    };
+
+    #[repr(C)]
+    pub struct ITaskbarListVtbl {
+        pub query_interface:
+            unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32,
+        pub add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        pub release: unsafe extern "system" fn(*mut c_void) -> u32,
+        pub hr_init: unsafe extern "system" fn(*mut c_void) -> i32,
+        pub add_tab: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32,
+        pub delete_tab: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32,
+        pub activate_tab: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32,
+        pub set_active_alt: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32,
+    }
 
     #[link(name = "user32")]
     unsafe extern "system" {
-        pub fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+        pub fn IsIconic(hwnd: *mut c_void) -> i32;
         pub fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
-        pub fn RedrawWindow(
-            hwnd: *mut c_void,
-            lprc_update: *const c_void,
-            hrgn_update: *mut c_void,
-            flags: u32,
-        ) -> i32;
         pub fn ShowWindow(hwnd: *mut c_void, cmd_show: i32) -> i32;
         pub fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        pub fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+        pub fn CoUninitialize();
+        pub fn CoCreateInstance(
+            rclsid: *const GUID,
+            p_unk_outer: *mut c_void,
+            dw_cls_context: u32,
+            riid: *const GUID,
+            ppv: *mut *mut c_void,
+        ) -> i32;
+    }
+
+    /// Shows or removes `hwnd`'s button on the Windows taskbar via `ITaskbarList`.
+    pub unsafe fn set_taskbar_tab(hwnd: *mut c_void, show: bool) {
+        let hr_init = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED) };
+        let should_uninit = hr_init == 0 || hr_init == 1; // S_OK or S_FALSE
+
+        let mut obj: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            CoCreateInstance(
+                &CLSID_TASKBAR_LIST,
+                std::ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_ITASKBAR_LIST,
+                &mut obj,
+            )
+        };
+        if hr >= 0 && !obj.is_null() {
+            let vtbl = unsafe { *(obj as *const *const ITaskbarListVtbl) };
+            if !vtbl.is_null() && unsafe { ((*vtbl).hr_init)(obj) } >= 0 {
+                if show {
+                    unsafe { ((*vtbl).add_tab)(obj, hwnd) };
+                } else {
+                    unsafe { ((*vtbl).delete_tab)(obj, hwnd) };
+                }
+            }
+            if !vtbl.is_null() {
+                unsafe { ((*vtbl).release)(obj) };
+            }
+        }
+
+        if should_uninit {
+            unsafe { CoUninitialize() };
+        }
     }
 }
 
@@ -54,74 +131,55 @@ pub fn extract_main_hwnd(cc: &eframe::CreationContext<'_>) -> Option<isize> {
     })
 }
 
-#[cfg(target_os = "windows")]
-unsafe fn post_hidden_paint(raw: *mut c_void) {
-    unsafe {
-        // Clear any stale RDW_INTERNALPAINT / dirty region, then post an explicit WM_PAINT.
-        // Unlike RedrawWindow(RDW_INTERNALPAINT) (which Windows ignores on SW_HIDE windows),
-        // an explicit PostMessageW(WM_PAINT) reaches winit's WndProc directly, emitting
-        // WindowEvent::RedrawRequested so eframe runs update() AND clears its internal
-        // pending-redraw state -> ControlFlow::Wait (0% CPU).
-        win32::RedrawWindow(
-            raw,
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            win32::RDW_VALIDATE | win32::RDW_NOINTERNALPAINT,
-        );
-        win32::PostMessageW(raw, win32::WM_PAINT, 0, 0);
-    }
-}
-
-/// Flushes any pending `eframe` redraw on a hidden (`SW_HIDE`) Windows HWND via explicit `WM_PAINT`.
+/// Minimizes the window and removes its taskbar button via `ITaskbarList::DeleteTab`
+/// instead of using `SW_HIDE` / `ViewportCommand::Visible(false)`.
 ///
-/// When `ViewportCommand::Visible(false)` hides the window, `ShowWindow(SW_HIDE)` fires
-/// `Focused(false)` / `CursorLeft` and leaves a pending redraw in `eframe`. Because Windows
-/// never synthesizes `WM_PAINT` for hidden windows, `winit::about_to_wait` would otherwise spin
-/// `ControlFlow::WaitUntil` at 100% of one logical CPU core. Posting explicit `WM_PAINT` triggers
-/// `WindowEvent::RedrawRequested`, lets `update()` run empty while hidden, and cleanly transitions
-/// `eframe` back into `ControlFlow::Wait` (0% CPU).
-pub fn post_hidden_flush(main_hwnd: Option<isize>, only_if_already_hidden: bool) {
+/// Keeping the HWND minimized (not `SW_HIDE`) lets `eframe`/`winit` sleep cleanly at
+/// ~0.0-0.3% CPU / 0% GPU without triggering Windows' hidden-window redraw spin loop.
+pub fn hide_to_tray_native(main_hwnd: Option<isize>) {
     #[cfg(target_os = "windows")]
     if let Some(hwnd) = main_hwnd {
         let raw = hwnd as *mut c_void;
         unsafe {
-            if !only_if_already_hidden || win32::IsWindowVisible(raw) == 0 {
-                post_hidden_paint(raw);
-            }
+            win32::ShowWindow(raw, win32::SW_MINIMIZE);
+            win32::set_taskbar_tab(raw, false);
         }
     }
     #[cfg(not(target_os = "windows"))]
-    let _ = (main_hwnd, only_if_already_hidden);
+    let _ = main_hwnd;
 }
 
-/// Wakes `eframe` even when the window is hidden in the Windows System Tray (`SW_HIDE`).
-///
-/// When hidden on Windows, we MUST NOT call `ctx.request_repaint()` because `UserEvent::RequestRepaint`
-/// schedules `RedrawWindow` (ignored by Windows on hidden windows), leaving `eframe` spinning one CPU
-/// core. Posting an explicit `WM_PAINT` directly triggers `WindowEvent::RedrawRequested` cleanly.
+/// Restores the taskbar button via `ITaskbarList::AddTab`, un-minimizes, and focuses the window.
+pub fn restore_from_tray_native(main_hwnd: Option<isize>) {
+    #[cfg(target_os = "windows")]
+    if let Some(hwnd) = main_hwnd {
+        let raw = hwnd as *mut c_void;
+        unsafe {
+            win32::set_taskbar_tab(raw, true);
+            win32::ShowWindow(raw, win32::SW_RESTORE);
+            win32::SetForegroundWindow(raw);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = main_hwnd;
+}
+
+/// Wakes `eframe` so tray actions, hotkeys, and track transitions execute even when minimized.
 pub fn wake_ui(ctx: &egui::Context, main_hwnd: Option<isize>) {
     #[cfg(target_os = "windows")]
     if let Some(hwnd) = main_hwnd {
         let raw = hwnd as *mut c_void;
         unsafe {
-            if win32::IsWindowVisible(raw) == 0 {
-                post_hidden_paint(raw);
+            if win32::IsIconic(raw) != 0 {
+                // On minimized HWNDs, Windows skips RedrawWindow/WM_PAINT synthesis;
+                // an explicit posted WM_PAINT triggers winit's RedrawRequested once
+                // so update() processes the event and returns cleanly to ControlFlow::Wait.
+                win32::PostMessageW(raw, win32::WM_PAINT, 0, 0);
                 return;
             }
         }
     }
     ctx.request_repaint();
-}
-
-pub fn show_window_native(main_hwnd: Option<isize>) {
-    #[cfg(target_os = "windows")]
-    if let Some(hwnd) = main_hwnd {
-        let raw = hwnd as *mut c_void;
-        unsafe {
-            win32::ShowWindow(raw, win32::SW_SHOW);
-            win32::SetForegroundWindow(raw);
-        }
-    }
 }
 
 /// Holds OS-level handles (System Tray, SMTC Media Controls, Global Hotkeys) alive for the app.

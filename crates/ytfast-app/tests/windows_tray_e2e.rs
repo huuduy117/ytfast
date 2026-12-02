@@ -138,6 +138,7 @@ unsafe extern "system" {
     fn GetWindowTextW(hwnd: HWND, buf: *mut u16, max_count: i32) -> i32;
     fn IsWindow(hwnd: HWND) -> BOOL;
     fn IsWindowVisible(hwnd: HWND) -> BOOL;
+    fn IsIconic(hwnd: HWND) -> BOOL;
     fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> BOOL;
     fn GetClientRect(hwnd: HWND, rect: *mut RECT) -> BOOL;
     fn PostMessageW(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> BOOL;
@@ -205,7 +206,11 @@ fn find_windows(pid: u32) -> (Option<HWND>, Option<HWND>) {
 }
 
 fn is_visible(hwnd: HWND) -> bool {
-    unsafe { IsWindowVisible(hwnd) != 0 }
+    unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 }
+}
+
+fn is_hidden_to_tray(hwnd: HWND) -> bool {
+    unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 }
 }
 
 fn window_exists(hwnd: HWND) -> bool {
@@ -333,11 +338,11 @@ fn windows_tray_full_lifecycle_e2e() {
         titlebar_height(main_hwnd)
     );
 
-    // 1. Close window (WM_CLOSE) -> must hide to tray, NOT exit.
+    // 1. Close window (WM_CLOSE) -> must minimize/hide to tray, NOT exit.
     post(main_hwnd, WM_CLOSE, 0, 0);
     assert!(
-        wait_until(Duration::from_secs(5), || !is_visible(main_hwnd)),
-        "WM_CLOSE with close_to_tray=true should hide the main window"
+        wait_until(Duration::from_secs(5), || is_hidden_to_tray(main_hwnd)),
+        "WM_CLOSE with close_to_tray=true should hide/minimize the main window to tray"
     );
     assert!(
         app.child.try_wait().unwrap().is_none(),
@@ -360,7 +365,7 @@ fn windows_tray_full_lifecycle_e2e() {
     if has_shell_taskbar() {
         post(main_hwnd, WM_CLOSE, 0, 0);
         assert!(
-            wait_until(Duration::from_secs(5), || !is_visible(main_hwnd)),
+            wait_until(Duration::from_secs(5), || is_hidden_to_tray(main_hwnd)),
             "second WM_CLOSE must hide window to tray"
         );
         post(tray_hwnd, WM_USER_TRAYICON, 0, WM_LBUTTONUP);
@@ -377,7 +382,7 @@ fn windows_tray_full_lifecycle_e2e() {
     // 4. Close to tray, then send playback menu actions (Play/Pause, Next, Previous):
     //    must keep process alive and NOT steal focus / unhide the window while gaming!
     post(main_hwnd, WM_CLOSE, 0, 0);
-    assert!(wait_until(Duration::from_secs(5), || !is_visible(main_hwnd)));
+    assert!(wait_until(Duration::from_secs(5), || is_hidden_to_tray(main_hwnd)));
     send_cmd(tray_hwnd, CMD_PLAY_PAUSE);
     send_cmd(tray_hwnd, CMD_NEXT);
     send_cmd(tray_hwnd, CMD_PREV);
@@ -387,7 +392,7 @@ fn windows_tray_full_lifecycle_e2e() {
         "playback tray actions must not crash process"
     );
     assert!(
-        !is_visible(main_hwnd),
+        is_hidden_to_tray(main_hwnd),
         "playback tray actions while hidden must keep window hidden (no focus steal)"
     );
 
@@ -419,7 +424,7 @@ fn windows_tray_full_lifecycle_e2e() {
 
     // 7. Close to tray, then click "Quit ytfast" from tray menu while hidden -> clean exit code 0!
     post(main_hwnd, WM_CLOSE, 0, 0);
-    assert!(wait_until(Duration::from_secs(5), || !is_visible(main_hwnd)));
+    assert!(wait_until(Duration::from_secs(5), || is_hidden_to_tray(main_hwnd)));
     send_cmd(tray_hwnd, CMD_QUIT);
     let status = app
         .wait_exit(Duration::from_secs(5))
@@ -458,8 +463,8 @@ fn hidden_tray_window_does_not_spin_cpu() {
     // Hide to tray via WM_CLOSE
     post(main_hwnd, WM_CLOSE, 0, 0);
     assert!(
-        wait_until(Duration::from_secs(5), || !is_visible(main_hwnd)),
-        "WM_CLOSE should hide window to tray"
+        wait_until(Duration::from_secs(5), || is_hidden_to_tray(main_hwnd)),
+        "WM_CLOSE should hide/minimize window to tray"
     );
 
     // Let hide flush + any trailing WM_MOUSELEAVE settle, then measure 1.5s of hidden CPU time.

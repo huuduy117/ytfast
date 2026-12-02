@@ -12,7 +12,9 @@ use ytfast_core::{
 use ytfast_youtube::YtDlpStatus;
 
 use crate::backend::{Backend, BackendCommand, BackendEvent};
-use crate::platform::{PlatformEvent, PlatformHost, show_window_native};
+use crate::platform::{
+    PlatformEvent, PlatformHost, hide_to_tray_native, restore_from_tray_native,
+};
 use crate::ui::theme::{self, Icon, IconBtnStyle};
 use crate::ui::{self, ActiveView, UiAction};
 
@@ -110,9 +112,9 @@ impl YtFastApp {
             match ev {
                 PlatformEvent::ShowWindow => {
                     self.window_hidden = false;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    restore_from_tray_native(self.platform.main_hwnd());
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    show_window_native(self.platform.main_hwnd());
                 }
                 PlatformEvent::TogglePlayPause => actions.push(UiAction::TogglePlayPause),
                 PlatformEvent::Play => {
@@ -135,9 +137,9 @@ impl YtFastApp {
                 PlatformEvent::ToggleMiniMode => {
                     if self.window_hidden {
                         self.window_hidden = false;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        restore_from_tray_native(self.platform.main_hwnd());
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                        show_window_native(self.platform.main_hwnd());
                     }
                     actions.push(UiAction::ToggleMiniMode);
                 }
@@ -1241,7 +1243,7 @@ impl YtFastApp {
 
 impl eframe::App for YtFastApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Intercept window close (X) and hide to System Tray for 0% GPU while gaming.
+        // Intercept window close (X) and minimize to System Tray (no SW_HIDE -> 0% CPU/GPU).
         if !self.window_hidden
             && ctx.input(|i| i.viewport().close_requested())
             && self.settings.close_to_tray
@@ -1249,11 +1251,11 @@ impl eframe::App for YtFastApp {
             && !self.force_quit
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            hide_to_tray_native(self.platform.main_hwnd());
             self.window_hidden = true;
             self.backend.set_ui_visible(false);
             self.backend.set_visualizer_active(false);
-            self.backend.schedule_hidden_flush();
         }
 
         self.drain_backend_events();
