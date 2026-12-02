@@ -3,8 +3,8 @@ use std::time::Duration;
 use egui::{Color32, Key, Modifiers, RichText, ScrollArea, Slider, Vec2};
 use ytfast_audio::{AudioCommand, AudioEvent};
 use ytfast_core::{
-    LibrarySnapshot, PlayQueue, PlaybackPhase, PlaybackSnapshot, Settings, Track,
-    model::format_time, parse_youtube_link,
+    CustomEqPreset, LibrarySnapshot, PlayQueue, PlaybackPhase, PlaybackSnapshot, Settings, Track,
+    VisualizerMode, model::format_time, parse_youtube_link,
 };
 
 use crate::backend::{Backend, BackendCommand, BackendEvent};
@@ -23,6 +23,7 @@ pub struct YtFastApp {
     active_view: ActiveView,
     search_input: String,
     new_playlist_name: String,
+    new_eq_preset_name: String,
     search_title: String,
     search_tracks: Vec<Track>,
     imported_playlist: Option<(String, String)>,
@@ -34,6 +35,8 @@ pub struct YtFastApp {
     autoplay_seeded_for: Option<String>,
     show_eq: bool,
     mini_mode: bool,
+    mini_show_eq: bool,
+    mini_show_pl: bool,
     shade_mode: bool,
     window_hidden: bool,
     force_quit: bool,
@@ -67,6 +70,7 @@ impl YtFastApp {
             active_view: ActiveView::Search,
             search_input: String::new(),
             new_playlist_name: String::new(),
+            new_eq_preset_name: String::new(),
             search_title: "Search YouTube or paste a video / playlist link".to_owned(),
             search_tracks: Vec::new(),
             imported_playlist: None,
@@ -78,6 +82,8 @@ impl YtFastApp {
             autoplay_seeded_for: None,
             show_eq: false,
             mini_mode: false,
+            mini_show_eq: false,
+            mini_show_pl: false,
             shade_mode: false,
             window_hidden: false,
             force_quit: false,
@@ -459,12 +465,54 @@ impl YtFastApp {
                         .send(BackendCommand::Audio(AudioCommand::SetEq(self.settings.eq)));
                     self.persist_settings();
                 }
+                UiAction::SaveCustomEqPreset(name) => {
+                    let eq = self.settings.eq.clamped();
+                    if let Some(existing) = self
+                        .settings
+                        .custom_eq_presets
+                        .iter_mut()
+                        .find(|p| p.name.eq_ignore_ascii_case(&name))
+                    {
+                        existing.eq = eq;
+                    } else {
+                        self.settings
+                            .custom_eq_presets
+                            .push(CustomEqPreset { name, eq });
+                    }
+                    self.persist_settings();
+                }
+                UiAction::ApplyCustomEqPreset(idx) => {
+                    if let Some(preset) = self.settings.custom_eq_presets.get(idx) {
+                        self.settings.eq = preset.eq.clamped();
+                        self.backend
+                            .send(BackendCommand::Audio(AudioCommand::SetEq(self.settings.eq)));
+                        self.persist_settings();
+                    }
+                }
+                UiAction::DeleteCustomEqPreset(idx) => {
+                    if idx < self.settings.custom_eq_presets.len() {
+                        self.settings.custom_eq_presets.remove(idx);
+                        self.persist_settings();
+                    }
+                }
+                UiAction::CycleVisualizerMode => {
+                    self.settings.visualizer_mode = self.settings.visualizer_mode.cycle();
+                    self.persist_settings();
+                }
                 UiAction::ToggleEqPanel => self.show_eq = !self.show_eq,
                 UiAction::ToggleMiniMode => {
                     self.mini_mode = !self.mini_mode;
                     if !self.mini_mode {
                         self.shade_mode = false;
                     }
+                    self.sync_window_chrome(ctx);
+                }
+                UiAction::ToggleMiniEq => {
+                    self.mini_show_eq = !self.mini_show_eq;
+                    self.sync_window_chrome(ctx);
+                }
+                UiAction::ToggleMiniPl => {
+                    self.mini_show_pl = !self.mini_show_pl;
                     self.sync_window_chrome(ctx);
                 }
                 UiAction::ToggleShadeMode => {
@@ -483,11 +531,11 @@ impl YtFastApp {
 
     fn sync_window_chrome(&self, ctx: &egui::Context) {
         if self.mini_mode {
-            let size = if self.shade_mode {
-                ui::mini_player::MINI_SHADE_SIZE
-            } else {
-                ui::mini_player::MINI_FULL_SIZE
-            };
+            let size = ui::mini_player::window_size(
+                self.shade_mode,
+                self.mini_show_eq,
+                self.mini_show_pl,
+            );
             ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::from(size)));
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
@@ -567,7 +615,13 @@ impl YtFastApp {
             .frame(egui::Frame::new().fill(BG_SURFACE).inner_margin(10.0))
             .show(ctx, |ui| {
                 if self.show_eq {
-                    ui::eq_panel::draw(ui, self.settings.eq, actions);
+                    ui::eq_panel::draw(
+                        ui,
+                        self.settings.eq,
+                        &self.settings.custom_eq_presets,
+                        &mut self.new_eq_preset_name,
+                        actions,
+                    );
                     ui.separator();
                 }
 
@@ -943,18 +997,25 @@ impl eframe::App for YtFastApp {
             self.handle_shortcuts(ctx, &mut actions);
 
             if self.mini_mode {
-                let spectrum = self.backend.spectrum().snapshot();
+                let vis = self.backend.spectrum().snapshot();
                 ui::mini_player::draw(
                     ctx,
                     self.queue.current(),
+                    self.queue.upcoming(),
                     &self.snapshot,
-                    spectrum,
+                    vis,
+                    self.settings.visualizer_mode,
+                    self.settings.eq,
                     self.shade_mode,
                     self.settings.always_on_top,
-                    self.settings.eq.enabled,
+                    self.mini_show_eq,
+                    self.mini_show_pl,
                     &mut actions,
                 );
-                if !self.shade_mode && self.snapshot.phase == PlaybackPhase::Playing {
+                // Repaint ~30fps only while actively playing and visualizer is enabled.
+                if self.snapshot.phase == PlaybackPhase::Playing
+                    && self.settings.visualizer_mode != VisualizerMode::Off
+                {
                     ctx.request_repaint_after(Duration::from_millis(33));
                 }
             } else {

@@ -19,6 +19,7 @@ use tracing::{error, info, warn};
 use ytfast_core::{EqSettings, PlaybackPhase, PlaybackSnapshot};
 
 use crate::eq::EqProcessor;
+use crate::limiter::LookaheadLimiter;
 use crate::stream::HttpRangeSource;
 use crate::vis::SpectrumTap;
 
@@ -297,6 +298,7 @@ fn run_audio_thread(
     let mut output: Option<AudioOutput> = None;
     let mut active: Option<ActiveTrack> = None;
     let mut eq = EqProcessor::new(48_000, EqSettings::default());
+    let mut limiter = LookaheadLimiter::new(48_000);
     let mut phase = PlaybackPhase::Stopped;
     let mut volume = 0.8_f32;
     let mut muted = false;
@@ -380,6 +382,7 @@ fn run_audio_thread(
                     phase = PlaybackPhase::Stopped;
                     ring.clear();
                     eq.reset();
+                    limiter.reset();
                     spectrum.clear();
                     if let Some(out) = &mut output {
                         out.pause();
@@ -400,6 +403,7 @@ fn run_audio_thread(
                                 track.eof = false;
                                 ring.clear();
                                 eq.reset();
+                                limiter.reset();
                                 emit_snapshot(phase, &active, volume, muted, &on_event);
                             }
                             Err(e) => warn!("Seek failed: {e}"),
@@ -416,6 +420,7 @@ fn run_audio_thread(
                     cancel_flag.store(false, Ordering::Relaxed);
                     ring.clear();
                     eq.reset();
+                    limiter.reset();
                     spectrum.clear();
                     active = None;
                     phase = PlaybackPhase::Loading;
@@ -425,6 +430,7 @@ fn run_audio_thread(
                         match AudioOutput::open(ring.clone()) {
                             Ok(out) => {
                                 eq.set_sample_rate(out.sample_rate);
+                                limiter.set_sample_rate(out.sample_rate);
                                 output = Some(out);
                             }
                             Err(e) => {
@@ -529,8 +535,9 @@ fn run_audio_thread(
                         let mut resampled = track.resampler.process(&stereo);
                         stereo.clear();
                         eq.process_stereo(&mut resampled);
-                        // Tap spectrum post-EQ and pre-volume (0% volume still animates).
+                        // Tap spectrum & oscilloscope post-EQ and pre-volume (0% volume still animates).
                         spectrum.push_stereo(&resampled);
+                        limiter.process_stereo(&mut resampled);
                         ring.push_stereo(&resampled);
 
                         track.position_secs += frames as f64 / f64::from(track.src_rate);

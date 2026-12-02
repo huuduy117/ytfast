@@ -61,11 +61,15 @@ impl Biquad {
     }
 }
 
-/// 10-band Winamp-style peaking EQ with preamp and soft-knee limiter.
+/// 10-band Winamp-style peaking EQ with preamp, stereo balance, and mono downmix.
+///
+/// Output headroom is handled downstream by `LookaheadLimiter`.
 pub struct EqProcessor {
     sample_rate: f64,
     settings: EqSettings,
     preamp_gain: f64,
+    left_gain: f32,
+    right_gain: f32,
     filters: [Biquad; 10],
 }
 
@@ -75,6 +79,8 @@ impl EqProcessor {
             sample_rate: f64::from(sample_rate.max(8_000)),
             settings: EqSettings::default(),
             preamp_gain: 1.0,
+            left_gain: 1.0,
+            right_gain: 1.0,
             filters: [Biquad::default(); 10],
         };
         proc.update(settings);
@@ -88,6 +94,10 @@ impl EqProcessor {
         }
         self.settings = clamped;
         self.preamp_gain = 10_f64.powf(f64::from(clamped.preamp_db) / 20.0);
+        // Attenuate the opposite channel for clean stereo balance without boosting above 0 dB.
+        self.left_gain = (1.0 - clamped.balance.max(0.0)).clamp(0.0, 1.0);
+        self.right_gain = (1.0 + clamped.balance.min(0.0)).clamp(0.0, 1.0);
+
         for (idx, &freq) in EQ_BANDS_HZ.iter().enumerate() {
             let mut next = Biquad::peaking(
                 self.sample_rate,
@@ -124,35 +134,39 @@ impl EqProcessor {
     }
 
     /// Processes interleaved stereo samples in place.
+    /// Balance and mono still apply even when the 10-band EQ is bypassed.
     pub fn process_stereo(&mut self, samples: &mut [f32]) {
-        if !self.settings.enabled {
-            return;
-        }
-        let preamp = self.preamp_gain;
-        for frame in samples.chunks_exact_mut(2) {
-            for (ch, sample) in frame.iter_mut().enumerate() {
-                let mut x = f64::from(*sample) * preamp;
-                for filter in &mut self.filters {
-                    if filter.active {
-                        x = filter.process_sample(ch, x);
+        if self.settings.enabled {
+            let preamp = self.preamp_gain;
+            for frame in samples.chunks_exact_mut(2) {
+                for (ch, sample) in frame.iter_mut().enumerate() {
+                    let mut x = f64::from(*sample) * preamp;
+                    for filter in &mut self.filters {
+                        if filter.active {
+                            x = filter.process_sample(ch, x);
+                        }
                     }
+                    *sample = x as f32;
                 }
-                *sample = soft_limit(x) as f32;
             }
         }
-    }
-}
 
-/// Smooth soft-knee limiter above 0.90 so +12 dB EQ boosts never harshly clip.
-#[inline]
-fn soft_limit(x: f64) -> f64 {
-    const KNEE: f64 = 0.90;
-    let ax = x.abs();
-    if ax <= KNEE {
-        x
-    } else {
-        let excess = (ax - KNEE) / (1.0 - KNEE);
-        x.signum() * (KNEE + (1.0 - KNEE) * excess.tanh())
+        if self.settings.mono {
+            for frame in samples.chunks_exact_mut(2) {
+                let m = 0.5 * (frame[0] + frame[1]);
+                frame[0] = m;
+                frame[1] = m;
+            }
+        }
+
+        if self.settings.balance.abs() > 1e-4 {
+            let lg = self.left_gain;
+            let rg = self.right_gain;
+            for frame in samples.chunks_exact_mut(2) {
+                frame[0] *= lg;
+                frame[1] *= rg;
+            }
+        }
     }
 }
 
@@ -170,16 +184,17 @@ mod tests {
     }
 
     #[test]
-    fn heavy_boost_stays_bounded_by_soft_limiter() {
-        let mut settings = EqSettings {
-            enabled: true,
-            preamp_db: 12.0,
-            bands_db: [12.0; 10],
+    fn mono_and_balance_apply_even_when_eq_bypassed() {
+        let settings = EqSettings {
+            enabled: false,
+            mono: true,
+            balance: -1.0,
+            ..Default::default()
         };
-        settings = settings.clamped();
         let mut eq = EqProcessor::new(48_000, settings);
-        let mut buf = [0.9_f32; 256];
+        let mut buf = [0.8_f32, 0.2];
         eq.process_stereo(&mut buf);
-        assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        assert!((buf[0] - 0.5).abs() < 1e-5);
+        assert!(buf[1].abs() < 1e-5);
     }
 }

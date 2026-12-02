@@ -85,10 +85,15 @@ pub struct PlaybackSnapshot {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct EqSettings {
     pub enabled: bool,
     pub preamp_db: f32,
     pub bands_db: [f32; 10],
+    /// Stereo balance: -1.0 = full left, 0.0 = center, 1.0 = full right.
+    pub balance: f32,
+    /// Downmix stereo to mono (useful when gaming with one earbud).
+    pub mono: bool,
 }
 
 impl Default for EqSettings {
@@ -97,6 +102,8 @@ impl Default for EqSettings {
             enabled: false,
             preamp_db: 0.0,
             bands_db: [0.0; 10],
+            balance: 0.0,
+            mono: false,
         }
     }
 }
@@ -107,6 +114,7 @@ impl EqSettings {
         for band in &mut self.bands_db {
             *band = band.clamp(-EQ_RANGE_DB, EQ_RANGE_DB);
         }
+        self.balance = self.balance.clamp(-1.0, 1.0);
         self
     }
 
@@ -115,6 +123,38 @@ impl EqSettings {
         self.preamp_db = preamp;
         self.bands_db = bands;
         self.enabled = preset != EqPreset::Flat;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CustomEqPreset {
+    pub name: String,
+    pub eq: EqSettings,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VisualizerMode {
+    #[default]
+    Spectrum,
+    Oscilloscope,
+    Off,
+}
+
+impl VisualizerMode {
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Spectrum => Self::Oscilloscope,
+            Self::Oscilloscope => Self::Off,
+            Self::Off => Self::Spectrum,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Spectrum => "SPEC",
+            Self::Oscilloscope => "OSC",
+            Self::Off => "OFF",
+        }
     }
 }
 
@@ -179,10 +219,14 @@ mod tests {
             enabled: true,
             preamp_db: 50.0,
             bands_db: [-30.0, 25.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            balance: 3.5,
+            mono: true,
         };
         eq = eq.clamped();
         assert_eq!(eq.preamp_db, EQ_RANGE_DB);
         assert_eq!(eq.bands_db[0], -EQ_RANGE_DB);
         assert_eq!(eq.bands_db[1], EQ_RANGE_DB);
+        assert_eq!(eq.balance, 1.0);
+        assert!(eq.mono);
     }
 }

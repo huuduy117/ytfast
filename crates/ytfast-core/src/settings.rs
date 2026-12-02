@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
-use crate::model::{EqSettings, RepeatMode};
+use crate::model::{CustomEqPreset, EqSettings, RepeatMode, VisualizerMode};
 
 #[derive(Clone, Debug)]
 pub struct AppDirs {
@@ -45,6 +45,8 @@ pub struct Settings {
     pub volume: f32,
     pub muted: bool,
     pub eq: EqSettings,
+    pub custom_eq_presets: Vec<CustomEqPreset>,
+    pub visualizer_mode: VisualizerMode,
     pub autoplay: bool,
     pub repeat: RepeatMode,
     pub close_to_tray: bool,
@@ -57,6 +59,8 @@ impl Default for Settings {
             volume: 0.8,
             muted: false,
             eq: EqSettings::default(),
+            custom_eq_presets: Vec::new(),
+            visualizer_mode: VisualizerMode::Spectrum,
             autoplay: true,
             repeat: RepeatMode::Off,
             close_to_tray: true,

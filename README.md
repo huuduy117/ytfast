@@ -10,9 +10,9 @@ Lightweight native YouTube music streamer built in Rust with `egui`, designed fo
   - Hardware Media Keys & Windows SMTC overlay (`souvlaki`).
   - Global Hotkeys: `Ctrl+Alt+Space` (Play/Pause), `Ctrl+Alt+Left/Right` (Prev/Next), `Ctrl+Alt+Up/Down` (independent app volume).
 - **Hybrid YouTube backend** — fast search and autoplay recommendations via InnerTube, reliable M4A/AAC audio resolution via `yt-dlp` with URL expiry caching and next-track prefetch.
-- **Pure-Rust audio pipeline** — bounded 256 KiB HTTP Range streaming, `symphonia` M4A/AAC decoding, 10-band Winamp biquad EQ with soft limiter, post-EQ 16-bar spectrum analyzer, and `cpal` 100ms output buffering.
+- **Pure-Rust audio & DSP pipeline** — bounded 256 KiB HTTP Range streaming, `symphonia` M4A/AAC decoding, 10-band Winamp biquad EQ with stereo balance, mono downmix, custom saved presets, 8ms lookahead limiter, post-EQ peak-hold spectrum + oscilloscope tap, and `cpal` 100ms output buffering.
 - **Local Library & Atomic Settings** — SQLite (`library.db`) for Liked Songs, Local Playlists, saved YouTube playlists, and Play History; atomic `settings.json` persistence (supports portable `ytfast-data` folder).
-- **Winamp-style Mini-Player (`Ctrl+M`)** — Shade mode, Always-on-Top, and live spectrum display.
+- **Winamp-style Mini-Player (`Ctrl+M`)** — Shade mode (with live mini visualizer), Always-on-Top, click-to-cycle Spectrum / Oscilloscope / Off, and inline stackable `EQ` and `PL` (Queue) drawers.
 
 ## Prerequisites
 

@@ -1,25 +1,53 @@
-use egui::{Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
-use ytfast_audio::SPECTRUM_BARS;
-use ytfast_core::{PlaybackPhase, PlaybackSnapshot, Track, model::format_time};
+use std::collections::VecDeque;
 
-use crate::ui::{UiAction, WINAMP_GREEN};
+use egui::{
+    Color32, CornerRadius, FontId, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind,
+    Vec2,
+};
+use ytfast_audio::{SPECTRUM_BARS, VisSnapshot, WAVE_SAMPLES};
+use ytfast_core::{
+    EqSettings, PlaybackPhase, PlaybackSnapshot, Track, VisualizerMode, model::format_time,
+};
 
-const BEZEL_BG: Color32 = Color32::from_rgb(28, 32, 42);
+use crate::ui::{UiAction, WINAMP_GREEN, eq_panel};
+
+const BEZEL_BG: Color32 = Color32::from_rgb(26, 30, 40);
 const SCREEN_BG: Color32 = Color32::from_rgb(8, 12, 10);
 const BORDER_LIGHT: Color32 = Color32::from_rgb(68, 76, 94);
 
-pub const MINI_FULL_SIZE: [f32; 2] = [344.0, 152.0];
-pub const MINI_SHADE_SIZE: [f32; 2] = [344.0, 40.0];
+pub const MINI_WIDTH: f32 = 348.0;
+pub const MINI_BASE_HEIGHT: f32 = 156.0;
+pub const MINI_EQ_HEIGHT: f32 = 122.0;
+pub const MINI_PL_HEIGHT: f32 = 132.0;
+pub const MINI_SHADE_HEIGHT: f32 = 40.0;
+
+pub fn window_size(shade: bool, show_eq: bool, show_pl: bool) -> [f32; 2] {
+    if shade {
+        return [MINI_WIDTH, MINI_SHADE_HEIGHT];
+    }
+    let mut h = MINI_BASE_HEIGHT;
+    if show_eq {
+        h += MINI_EQ_HEIGHT;
+    }
+    if show_pl {
+        h += MINI_PL_HEIGHT;
+    }
+    [MINI_WIDTH, h]
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn draw(
     ctx: &egui::Context,
     track: Option<&Track>,
+    upcoming: &VecDeque<Track>,
     snapshot: &PlaybackSnapshot,
-    spectrum: [f32; SPECTRUM_BARS],
+    vis: VisSnapshot,
+    vis_mode: VisualizerMode,
+    eq: EqSettings,
     shade_mode: bool,
     always_on_top: bool,
-    eq_enabled: bool,
+    show_eq: bool,
+    show_pl: bool,
     actions: &mut Vec<UiAction>,
 ) {
     let frame = egui::Frame::new()
@@ -37,11 +65,15 @@ pub fn draw(
                     .color(WINAMP_GREEN),
             );
             if shade_mode {
+                if vis_mode != VisualizerMode::Off {
+                    draw_visualizer(ui, vis, vis_mode, Vec2::new(50.0, 16.0), actions);
+                }
                 let title = track.map(|t| t.title.as_str()).unwrap_or("Ready");
-                ui.add(
+                ui.add_sized(
+                    [110.0, 16.0],
                     egui::Label::new(
                         RichText::new(title)
-                            .font(FontId::monospace(10.5))
+                            .font(FontId::monospace(10.0))
                             .color(Color32::from_rgb(190, 240, 200)),
                     )
                     .truncate(),
@@ -90,7 +122,6 @@ pub fn draw(
             });
         });
 
-        // Allow dragging the undecorated mini-player by its top bar.
         let drag_resp = ui.interact(
             title_bar.response.rect,
             ui.id().with("winamp_drag"),
@@ -106,7 +137,7 @@ pub fn draw(
 
         ui.add_space(4.0);
 
-        // LED Display: Time + Live 16-bar Spectrum + Scrolling Title.
+        // LED Display: Time + Clickable Spectrum/Oscilloscope + Scrolling Title.
         egui::Frame::new()
             .fill(SCREEN_BG)
             .stroke(Stroke::new(1.0_f32, Color32::from_rgb(35, 50, 40)))
@@ -114,7 +145,6 @@ pub fn draw(
             .inner_margin(egui::Margin::same(6))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    // Left: LED Clock + Spectrum Analyzer
                     ui.vertical(|ui| {
                         let time_str = format_time(snapshot.position_secs.max(0.0) as u64);
                         ui.label(
@@ -123,12 +153,11 @@ pub fn draw(
                                 .strong()
                                 .color(WINAMP_GREEN),
                         );
-                        draw_spectrum(ui, spectrum, Vec2::new(96.0, 26.0));
+                        draw_visualizer(ui, vis, vis_mode, Vec2::new(98.0, 28.0), actions);
                     });
 
                     ui.add_space(6.0);
 
-                    // Right: Scrolling title + status line
                     ui.vertical(|ui| {
                         let raw_title = match track {
                             Some(t) => format!("{} - {}", t.channel, t.title),
@@ -142,10 +171,10 @@ pub fn draw(
                         );
 
                         let phase_str = match snapshot.phase {
-                            PlaybackPhase::Playing => "PLAYING  M4A/AAC",
-                            PlaybackPhase::Paused => "PAUSED",
-                            PlaybackPhase::Loading => "BUFFERING...",
-                            PlaybackPhase::Stopped => "STOPPED",
+                            PlaybackPhase::Playing => format!("PLAY  AAC  {}", vis_mode.label()),
+                            PlaybackPhase::Paused => "PAUSED".to_owned(),
+                            PlaybackPhase::Loading => "BUFFERING...".to_owned(),
+                            PlaybackPhase::Stopped => "STOPPED".to_owned(),
                         };
                         ui.label(
                             RichText::new(phase_str)
@@ -153,7 +182,6 @@ pub fn draw(
                                 .color(Color32::from_rgb(110, 180, 125)),
                         );
 
-                        // Compact volume slider
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("VOL")
@@ -192,7 +220,7 @@ pub fn draw(
 
         ui.add_space(2.0);
 
-        // Classic Winamp Transport Row
+        // Classic Winamp Transport Row + inline EQ & PL toggles
         ui.horizontal(|ui| {
             if ui.button("|<").on_hover_text("Previous").clicked() {
                 actions.push(UiAction::PreviousTrack);
@@ -212,49 +240,175 @@ pub fn draw(
                 actions.push(UiAction::NextTrack);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let eq_color = if eq_enabled { WINAMP_GREEN } else { Color32::GRAY };
+                let pl_color = if show_pl { WINAMP_GREEN } else { Color32::GRAY };
                 if ui
-                    .button(RichText::new("EQ").color(eq_color))
-                    .on_hover_text("Open Equalizer in main window")
+                    .button(RichText::new("PL").color(pl_color))
+                    .on_hover_text("Toggle Mini Playlist / Queue")
                     .clicked()
                 {
-                    actions.push(UiAction::ToggleMiniMode);
-                    actions.push(UiAction::ToggleEqPanel);
+                    actions.push(UiAction::ToggleMiniPl);
+                }
+                let eq_color = if show_eq || eq.enabled {
+                    WINAMP_GREEN
+                } else {
+                    Color32::GRAY
+                };
+                if ui
+                    .button(RichText::new("EQ").color(eq_color))
+                    .on_hover_text("Toggle inline Winamp Equalizer")
+                    .clicked()
+                {
+                    actions.push(UiAction::ToggleMiniEq);
                 }
             });
         });
+
+        // Stacked inline Winamp Equalizer drawer
+        if show_eq {
+            ui.add_space(4.0);
+            egui::Frame::new()
+                .fill(Color32::from_rgb(18, 21, 28))
+                .stroke(Stroke::new(1.0_f32, BORDER_LIGHT))
+                .corner_radius(CornerRadius::same(3))
+                .inner_margin(egui::Margin::same(5))
+                .show(ui, |ui| {
+                    eq_panel::draw_mini(ui, eq, actions);
+                });
+        }
+
+        // Stacked inline Winamp Playlist / Queue drawer
+        if show_pl {
+            ui.add_space(4.0);
+            egui::Frame::new()
+                .fill(SCREEN_BG)
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(35, 50, 40)))
+                .corner_radius(CornerRadius::same(3))
+                .inner_margin(egui::Margin::same(5))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("WINAMP QUEUE ({})", upcoming.len()))
+                            .font(FontId::monospace(9.5))
+                            .color(Color32::from_rgb(110, 180, 125)),
+                    );
+                    ScrollArea::vertical()
+                        .id_salt("mini_pl_scroll")
+                        .max_height(98.0)
+                        .show(ui, |ui| {
+                            if upcoming.is_empty() {
+                                ui.label(
+                                    RichText::new("(queue empty)")
+                                        .font(FontId::monospace(10.0))
+                                        .color(Color32::GRAY),
+                                );
+                            }
+                            for (idx, item) in upcoming.iter().enumerate() {
+                                let line = format!(
+                                    "{:02}. {} ({})",
+                                    idx + 1,
+                                    item.title,
+                                    item.display_duration()
+                                );
+                                if ui
+                                    .selectable_label(
+                                        false,
+                                        RichText::new(line)
+                                            .font(FontId::monospace(10.0))
+                                            .color(WINAMP_GREEN),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::JumpToQueue(idx));
+                                }
+                            }
+                        });
+                });
+        }
     });
 }
 
-fn draw_spectrum(ui: &mut egui::Ui, bars: [f32; SPECTRUM_BARS], size: Vec2) {
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+fn draw_visualizer(
+    ui: &mut egui::Ui,
+    vis: VisSnapshot,
+    mode: VisualizerMode,
+    size: Vec2,
+    actions: &mut Vec<UiAction>,
+) {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if resp
+        .on_hover_text("Click to switch: Spectrum / Oscilloscope / Off")
+        .clicked()
+    {
+        actions.push(UiAction::CycleVisualizerMode);
+    }
+
     let painter = ui.painter();
     painter.rect_filled(rect, 2.0, Color32::from_rgb(4, 8, 6));
 
-    let gap = 1.5_f32;
-    let bar_w = ((rect.width() - gap * (SPECTRUM_BARS as f32 - 1.0)) / SPECTRUM_BARS as f32)
-        .max(2.0);
-    for (i, &level) in bars.iter().enumerate() {
-        let h = (level.clamp(0.0, 1.0) * (rect.height() - 2.0)).max(1.5);
-        let x = rect.left() + i as f32 * (bar_w + gap);
-        let bar_rect = Rect::from_min_max(
-            Pos2::new(x, rect.bottom() - h),
-            Pos2::new(x + bar_w, rect.bottom()),
-        );
-        let color = if level > 0.82 {
-            Color32::from_rgb(235, 70, 60)
-        } else if level > 0.55 {
-            Color32::from_rgb(235, 210, 60)
-        } else {
-            WINAMP_GREEN
-        };
-        painter.rect_filled(bar_rect, 0.5, color);
-        painter.rect_stroke(
-            bar_rect,
-            0.5,
-            Stroke::new(0.5_f32, Color32::from_rgba_unmultiplied(0, 0, 0, 80)),
-            StrokeKind::Inside,
-        );
+    match mode {
+        VisualizerMode::Off => {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "VIS OFF",
+                FontId::monospace(8.5),
+                Color32::from_rgb(65, 85, 70),
+            );
+        }
+        VisualizerMode::Spectrum => {
+            let gap = 1.5_f32;
+            let bar_w =
+                ((rect.width() - gap * (SPECTRUM_BARS as f32 - 1.0)) / SPECTRUM_BARS as f32)
+                    .max(1.5);
+            for i in 0..SPECTRUM_BARS {
+                let level = vis.bars[i].clamp(0.0, 1.0);
+                let peak = vis.peaks[i].clamp(0.0, 1.0);
+                let h = (level * (rect.height() - 2.0)).max(1.0);
+                let x = rect.left() + i as f32 * (bar_w + gap);
+                let bar_rect = Rect::from_min_max(
+                    Pos2::new(x, rect.bottom() - h),
+                    Pos2::new(x + bar_w, rect.bottom()),
+                );
+                let color = if level > 0.82 {
+                    Color32::from_rgb(235, 70, 60)
+                } else if level > 0.55 {
+                    Color32::from_rgb(235, 210, 60)
+                } else {
+                    WINAMP_GREEN
+                };
+                painter.rect_filled(bar_rect, 0.5, color);
+                painter.rect_stroke(
+                    bar_rect,
+                    0.5,
+                    Stroke::new(0.5_f32, Color32::from_rgba_unmultiplied(0, 0, 0, 80)),
+                    StrokeKind::Inside,
+                );
+
+                // Classic Winamp falling peak-hold dot
+                if peak > 0.04 {
+                    let peak_y = (rect.bottom() - peak * (rect.height() - 2.0)).max(rect.top());
+                    let cap = Rect::from_min_max(
+                        Pos2::new(x, peak_y),
+                        Pos2::new(x + bar_w, (peak_y + 1.8).min(rect.bottom())),
+                    );
+                    painter.rect_filled(cap, 0.0, Color32::from_rgb(220, 245, 225));
+                }
+            }
+        }
+        VisualizerMode::Oscilloscope => {
+            let mid_y = rect.center().y;
+            let amp = rect.height() * 0.45;
+            let step = rect.width() / (WAVE_SAMPLES as f32 - 1.0);
+            let mut prev = Pos2::new(rect.left(), mid_y - vis.wave[0].clamp(-1.0, 1.0) * amp);
+            let stroke = Stroke::new(1.2_f32, WINAMP_GREEN);
+            for i in 1..WAVE_SAMPLES {
+                let pt = Pos2::new(
+                    rect.left() + i as f32 * step,
+                    mid_y - vis.wave[i].clamp(-1.0, 1.0) * amp,
+                );
+                painter.line_segment([prev, pt], stroke);
+                prev = pt;
+            }
+        }
     }
 }
 
