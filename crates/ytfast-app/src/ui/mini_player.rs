@@ -1,24 +1,21 @@
 use std::collections::VecDeque;
 
 use egui::{
-    Color32, CornerRadius, FontId, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind,
-    Vec2,
+    Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Margin, Pos2, Rect, RichText,
+    ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 use ytfast_audio::{SPECTRUM_BARS, VisSnapshot, WAVE_SAMPLES};
 use ytfast_core::{
     EqSettings, PlaybackPhase, PlaybackSnapshot, Track, VisualizerMode, model::format_time,
 };
 
-use crate::ui::{UiAction, WINAMP_GREEN, eq_panel};
+use crate::ui::theme::{self, Icon, IconBtnStyle};
+use crate::ui::{UiAction, eq_panel};
 
-const BEZEL_BG: Color32 = Color32::from_rgb(26, 30, 40);
-const SCREEN_BG: Color32 = Color32::from_rgb(8, 12, 10);
-const BORDER_LIGHT: Color32 = Color32::from_rgb(68, 76, 94);
-
-pub const MINI_WIDTH: f32 = 348.0;
-pub const MINI_BASE_HEIGHT: f32 = 156.0;
-pub const MINI_EQ_HEIGHT: f32 = 122.0;
-pub const MINI_PL_HEIGHT: f32 = 132.0;
+pub const MINI_WIDTH: f32 = 352.0;
+pub const MINI_BASE_HEIGHT: f32 = 172.0;
+pub const MINI_EQ_HEIGHT: f32 = 120.0;
+pub const MINI_PL_HEIGHT: f32 = 136.0;
 pub const MINI_SHADE_HEIGHT: f32 = 40.0;
 
 pub fn window_size(shade: bool, show_eq: bool, show_pl: bool) -> [f32; 2] {
@@ -50,72 +47,113 @@ pub fn draw(
     show_pl: bool,
     actions: &mut Vec<UiAction>,
 ) {
-    let frame = egui::Frame::new()
-        .fill(BEZEL_BG)
-        .stroke(Stroke::new(1.5_f32, BORDER_LIGHT))
-        .inner_margin(egui::Margin::same(6));
+    let chassis = Frame::new()
+        .fill(theme::led::CHASSIS)
+        .stroke(Stroke::new(1.0_f32, theme::BORDER_HOVER))
+        .inner_margin(Margin::same(theme::SPACE_SM as i8));
 
-    egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-        // Classic Winamp title bar (drag anywhere on the bar to move window).
+    egui::CentralPanel::default().frame(chassis).show(ctx, |ui| {
+        ui.spacing_mut().item_spacing.y = theme::SPACE_XS;
+
+        // --- Hardware Title Bar (drag anywhere on empty bar to move window) ---
         let title_bar = ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+
+            let led_status = match snapshot.phase {
+                PlaybackPhase::Playing => theme::led::PHOSPHOR,
+                PlaybackPhase::Loading => theme::WARNING,
+                PlaybackPhase::Paused | PlaybackPhase::Stopped => theme::TEXT_MUTED,
+            };
+            theme::status_dot(ui, led_status, 6.0);
+
             ui.label(
-                RichText::new("YTFAST")
+                RichText::new("ytfast")
                     .font(FontId::monospace(11.0))
-                    .strong()
-                    .color(WINAMP_GREEN),
+                    .color(theme::TEXT_PRIMARY),
             );
+
             if shade_mode {
                 if vis_mode != VisualizerMode::Off {
-                    draw_visualizer(ui, vis, vis_mode, Vec2::new(50.0, 16.0), actions);
+                    draw_visualizer(ui, vis, vis_mode, Vec2::new(48.0, 18.0), actions);
                 }
                 let title = track.map(|t| t.title.as_str()).unwrap_or("Ready");
+                let text_w = (ui.available_width() - 122.0).max(56.0);
                 ui.add_sized(
-                    [110.0, 16.0],
+                    [text_w, 18.0],
                     egui::Label::new(
                         RichText::new(title)
-                            .font(FontId::monospace(10.0))
-                            .color(Color32::from_rgb(190, 240, 200)),
+                            .font(FontId::monospace(10.5))
+                            .color(theme::led::PHOSPHOR_SOFT),
                     )
                     .truncate(),
                 );
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .small_button("[]")
-                    .on_hover_text("Return to main window (Ctrl+M)")
-                    .clicked()
+
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+
+                if theme::icon_button(
+                    ui,
+                    Icon::Expand,
+                    22.0,
+                    IconBtnStyle::Ghost,
+                    "Return to main window (Ctrl+M)",
+                )
+                .clicked()
                 {
                     actions.push(UiAction::ToggleMiniMode);
                 }
-                if ui
-                    .small_button(if shade_mode { "v" } else { "_" })
-                    .on_hover_text("Toggle Shade Mode")
-                    .clicked()
+
+                let shade_style = if shade_mode {
+                    IconBtnStyle::GhostLed
+                } else {
+                    IconBtnStyle::Ghost
+                };
+                if theme::icon_button(
+                    ui,
+                    Icon::Collapse,
+                    22.0,
+                    shade_style,
+                    if shade_mode {
+                        "Expand mini-player"
+                    } else {
+                        "Shade mode"
+                    },
+                )
+                .clicked()
                 {
                     actions.push(UiAction::ToggleShadeMode);
                 }
-                let pin_text = if always_on_top { "PIN*" } else { "PIN" };
-                if ui
-                    .small_button(RichText::new(pin_text).color(if always_on_top {
-                        WINAMP_GREEN
-                    } else {
-                        Color32::GRAY
-                    }))
-                    .on_hover_text("Always on top")
-                    .clicked()
-                {
+
+                let pin_style = if always_on_top {
+                    IconBtnStyle::GhostLed
+                } else {
+                    IconBtnStyle::Ghost
+                };
+                if theme::icon_button(ui, Icon::Pin, 22.0, pin_style, "Always on top").clicked() {
                     actions.push(UiAction::ToggleAlwaysOnTop);
                 }
+
                 if shade_mode {
-                    if ui.small_button(">|").clicked() {
+                    if theme::icon_button(ui, Icon::Next, 22.0, IconBtnStyle::Ghost, "Next")
+                        .clicked()
+                    {
                         actions.push(UiAction::NextTrack);
                     }
-                    let play_lbl = if snapshot.phase == PlaybackPhase::Playing {
-                        "||"
+                    let play_icon = if snapshot.phase == PlaybackPhase::Playing {
+                        Icon::Pause
                     } else {
-                        ">"
+                        Icon::Play
                     };
-                    if ui.small_button(play_lbl).clicked() {
+                    if theme::icon_button(
+                        ui,
+                        play_icon,
+                        22.0,
+                        IconBtnStyle::GhostLed,
+                        "Play / Pause",
+                    )
+                    .clicked()
+                    {
                         actions.push(UiAction::TogglePlayPause);
                     }
                 }
@@ -135,127 +173,162 @@ pub fn draw(
             return;
         }
 
-        ui.add_space(4.0);
-
-        // LED Display: Time + Clickable Spectrum/Oscilloscope + Scrolling Title.
-        egui::Frame::new()
-            .fill(SCREEN_BG)
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(35, 50, 40)))
-            .corner_radius(CornerRadius::same(3))
-            .inner_margin(egui::Margin::same(6))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        let time_str = format_time(snapshot.position_secs.max(0.0) as u64);
-                        ui.label(
-                            RichText::new(format!("{time_str:>5}"))
-                                .font(FontId::monospace(18.0))
-                                .strong()
-                                .color(WINAMP_GREEN),
-                        );
-                        draw_visualizer(ui, vis, vis_mode, Vec2::new(98.0, 28.0), actions);
-                    });
-
-                    ui.add_space(6.0);
-
-                    ui.vertical(|ui| {
-                        let raw_title = match track {
-                            Some(t) => format!("{} - {}", t.channel, t.title),
-                            None => "ytfast - Ready (Ctrl+M for full window)".to_owned(),
-                        };
-                        let shown = marquee_slice(&raw_title, 26, ctx.input(|i| i.time));
-                        ui.label(
-                            RichText::new(shown)
-                                .font(FontId::monospace(11.5))
-                                .color(WINAMP_GREEN),
-                        );
-
-                        let phase_str = match snapshot.phase {
-                            PlaybackPhase::Playing => format!("PLAY  AAC  {}", vis_mode.label()),
-                            PlaybackPhase::Paused => "PAUSED".to_owned(),
-                            PlaybackPhase::Loading => "BUFFERING...".to_owned(),
-                            PlaybackPhase::Stopped => "STOPPED".to_owned(),
-                        };
-                        ui.label(
-                            RichText::new(phase_str)
-                                .font(FontId::monospace(9.5))
-                                .color(Color32::from_rgb(110, 180, 125)),
-                        );
-
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("VOL")
-                                    .font(FontId::monospace(9.0))
-                                    .color(Color32::GRAY),
-                            );
-                            let mut vol = snapshot.volume;
-                            if ui
-                                .add(egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false))
-                                .changed()
-                            {
-                                actions.push(UiAction::SetVolume(vol));
-                            }
-                        });
-                    });
-                });
-            });
-
-        ui.add_space(4.0);
-
-        // Seek bar
         let total = snapshot
             .duration_secs
             .or_else(|| track.and_then(|t| t.duration_secs.map(|d| d as f64)))
             .unwrap_or(1.0)
             .max(1.0);
-        let mut pos = snapshot.position_secs.clamp(0.0, total);
-        let seek_resp = ui.add(
-            egui::Slider::new(&mut pos, 0.0..=total)
-                .show_value(false)
-                .trailing_fill(true),
-        );
-        if seek_resp.drag_stopped() || (seek_resp.changed() && !seek_resp.dragged()) {
-            actions.push(UiAction::Seek(pos));
-        }
 
         ui.add_space(2.0);
 
-        // Classic Winamp Transport Row + inline EQ & PL toggles
+        // --- Recessed LED Display (Timecode, Clickable Visualizer, Marquee, Volume) ---
+        theme::led_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = theme::SPACE_SM;
+
+                // Left readout: elapsed / total time + live visualizer
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let time_str = format_time(snapshot.position_secs.max(0.0) as u64);
+                        ui.label(
+                            RichText::new(format!("{time_str:>5}"))
+                                .font(FontId::monospace(17.0))
+                                .color(theme::led::PHOSPHOR),
+                        );
+                        if track.is_some() {
+                            ui.label(
+                                RichText::new(format!("/{}", format_time(total as u64)))
+                                    .font(FontId::monospace(9.5))
+                                    .color(theme::led::DIM),
+                            );
+                        }
+                    });
+                    draw_visualizer(ui, vis, vis_mode, Vec2::new(104.0, 28.0), actions);
+                });
+
+                // Right readout: marquee title, codec/vis status, inline volume
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+
+                    let raw_title = match track {
+                        Some(t) => format!("{} — {}", t.channel, t.title),
+                        None => "Ready · Ctrl+M for main window".to_owned(),
+                    };
+                    let shown = marquee_slice(&raw_title, 26, ctx.input(|i| i.time));
+                    ui.label(
+                        RichText::new(shown)
+                            .font(FontId::monospace(11.0))
+                            .color(theme::led::PHOSPHOR),
+                    );
+
+                    let phase_str = match snapshot.phase {
+                        PlaybackPhase::Playing => format!("PLAY · AAC · {}", vis_mode.label()),
+                        PlaybackPhase::Paused => "PAUSED".to_owned(),
+                        PlaybackPhase::Loading => "BUFFERING".to_owned(),
+                        PlaybackPhase::Stopped => "STOPPED".to_owned(),
+                    };
+                    ui.label(
+                        RichText::new(phase_str)
+                            .font(FontId::monospace(9.5))
+                            .color(theme::led::DIM),
+                    );
+
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let vol_icon = if snapshot.muted || snapshot.volume <= 0.001 {
+                            Icon::VolumeMute
+                        } else {
+                            Icon::Volume
+                        };
+                        if theme::icon_button(
+                            ui,
+                            vol_icon,
+                            18.0,
+                            if snapshot.muted {
+                                IconBtnStyle::GhostAccent
+                            } else {
+                                IconBtnStyle::Ghost
+                            },
+                            if snapshot.muted { "Unmute" } else { "Mute" },
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::ToggleMute);
+                        }
+
+                        let mut vol = snapshot.volume;
+                        let vol_w = (ui.available_width() - 4.0).max(60.0);
+                        if theme::volume_slider(
+                            ui,
+                            ui.id().with("mini_vol"),
+                            &mut vol,
+                            snapshot.muted,
+                            vol_w,
+                        ) {
+                            actions.push(UiAction::SetVolume(vol));
+                        }
+                    });
+                });
+            });
+        });
+
+        // --- Scrubber (4px rail, animated thumb, zero drag snap-back) ---
+        if let Some(target) = theme::scrubber(
+            ui,
+            ui.id().with("mini_seek"),
+            snapshot.position_secs,
+            total,
+            ui.available_width(),
+        ) {
+            actions.push(UiAction::Seek(target));
+        }
+
+        // --- Transport Controls + Inline EQ / PL Drawer Toggles ---
         ui.horizontal(|ui| {
-            if ui.button("|<").on_hover_text("Previous").clicked() {
+            ui.spacing_mut().item_spacing.x = 4.0;
+
+            if theme::icon_button(ui, Icon::Prev, 26.0, IconBtnStyle::Ghost, "Previous").clicked() {
                 actions.push(UiAction::PreviousTrack);
             }
-            let play_btn = if snapshot.phase == PlaybackPhase::Playing {
-                "||"
+
+            let play_icon = if snapshot.phase == PlaybackPhase::Playing {
+                Icon::Pause
             } else {
-                ">"
+                Icon::Play
             };
-            if ui.button(play_btn).on_hover_text("Play / Pause").clicked() {
+            if theme::icon_button(
+                ui,
+                play_icon,
+                30.0,
+                IconBtnStyle::PrimaryCircle,
+                "Play / Pause",
+            )
+            .clicked()
+            {
                 actions.push(UiAction::TogglePlayPause);
             }
-            if ui.button("[]").on_hover_text("Stop").clicked() {
+
+            if theme::icon_button(ui, Icon::Stop, 26.0, IconBtnStyle::Ghost, "Stop").clicked() {
                 actions.push(UiAction::Stop);
             }
-            if ui.button(">|").on_hover_text("Next").clicked() {
+
+            if theme::icon_button(ui, Icon::Next, 26.0, IconBtnStyle::Ghost, "Next").clicked() {
                 actions.push(UiAction::NextTrack);
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let pl_color = if show_pl { WINAMP_GREEN } else { Color32::GRAY };
-                if ui
-                    .button(RichText::new("PL").color(pl_color))
-                    .on_hover_text("Toggle Mini Playlist / Queue")
+
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+
+                if mini_deck_toggle(ui, "PL", show_pl, !upcoming.is_empty())
+                    .on_hover_text("Toggle queue drawer")
                     .clicked()
                 {
                     actions.push(UiAction::ToggleMiniPl);
                 }
-                let eq_color = if show_eq || eq.enabled {
-                    WINAMP_GREEN
-                } else {
-                    Color32::GRAY
-                };
-                if ui
-                    .button(RichText::new("EQ").color(eq_color))
-                    .on_hover_text("Toggle inline Winamp Equalizer")
+                if mini_deck_toggle(ui, "EQ", show_eq, eq.enabled)
+                    .on_hover_text("Toggle inline equalizer")
                     .clicked()
                 {
                     actions.push(UiAction::ToggleMiniEq);
@@ -263,58 +336,53 @@ pub fn draw(
             });
         });
 
-        // Stacked inline Winamp Equalizer drawer
+        // --- Stacked Inline Equalizer Drawer ---
         if show_eq {
-            ui.add_space(4.0);
-            egui::Frame::new()
-                .fill(Color32::from_rgb(18, 21, 28))
-                .stroke(Stroke::new(1.0_f32, BORDER_LIGHT))
-                .corner_radius(CornerRadius::same(3))
-                .inner_margin(egui::Margin::same(5))
+            ui.add_space(2.0);
+            theme::recessed_frame()
+                .inner_margin(Margin::same(6))
                 .show(ui, |ui| {
                     eq_panel::draw_mini(ui, eq, actions);
                 });
         }
 
-        // Stacked inline Winamp Playlist / Queue drawer
+        // --- Stacked Inline Queue Drawer ---
         if show_pl {
-            ui.add_space(4.0);
-            egui::Frame::new()
-                .fill(SCREEN_BG)
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(35, 50, 40)))
-                .corner_radius(CornerRadius::same(3))
-                .inner_margin(egui::Margin::same(5))
+            ui.add_space(2.0);
+            theme::led_frame()
+                .inner_margin(Margin::same(6))
                 .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(format!("WINAMP QUEUE ({})", upcoming.len()))
-                            .font(FontId::monospace(9.5))
-                            .color(Color32::from_rgb(110, 180, 125)),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Queue")
+                                .font(FontId::monospace(10.0))
+                                .color(theme::led::DIM),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{} tracks", upcoming.len()))
+                                    .font(FontId::monospace(9.5))
+                                    .color(theme::led::DIM),
+                            );
+                        });
+                    });
+                    ui.add_space(2.0);
                     ScrollArea::vertical()
                         .id_salt("mini_pl_scroll")
-                        .max_height(98.0)
+                        .max_height(96.0)
+                        .auto_shrink([false, false])
                         .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
                             if upcoming.is_empty() {
                                 ui.label(
-                                    RichText::new("(queue empty)")
+                                    RichText::new("Queue is empty")
                                         .font(FontId::monospace(10.0))
-                                        .color(Color32::GRAY),
+                                        .color(theme::led::DIM),
                                 );
+                                return;
                             }
                             for (idx, item) in upcoming.iter().enumerate() {
-                                let line = format!(
-                                    "{:02}. {} ({})",
-                                    idx + 1,
-                                    item.title,
-                                    item.display_duration()
-                                );
-                                if ui
-                                    .selectable_label(
-                                        false,
-                                        RichText::new(line)
-                                            .font(FontId::monospace(10.0))
-                                            .color(WINAMP_GREEN),
-                                    )
+                                if mini_queue_row(ui, idx, &item.title, &item.display_duration())
                                     .clicked()
                                 {
                                     actions.push(UiAction::JumpToQueue(idx));
@@ -326,84 +394,187 @@ pub fn draw(
     });
 }
 
+fn mini_deck_toggle(ui: &mut Ui, label: &str, open: bool, active_dot: bool) -> egui::Response {
+    let size = Vec2::new(40.0, 24.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+
+    if ui.is_rect_visible(rect) {
+        let hov = ui.ctx().animate_bool(resp.id, resp.hovered());
+        let painter = ui.painter();
+
+        let bg = if open {
+            theme::led::BG
+        } else {
+            theme::lerp_color(theme::BG_RAISED, theme::BG_HOVER, hov)
+        };
+        let border = if open {
+            theme::led::PHOSPHOR.linear_multiply(0.6)
+        } else {
+            theme::lerp_color(theme::BORDER_SUBTLE, theme::BORDER_HOVER, hov)
+        };
+        let fg = if open {
+            theme::led::PHOSPHOR
+        } else {
+            theme::lerp_color(theme::TEXT_SECONDARY, theme::TEXT_PRIMARY, hov)
+        };
+
+        painter.rect_filled(rect, CornerRadius::same(theme::RADIUS_SM), bg);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(theme::RADIUS_SM),
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+
+        let dot_x = rect.left() + 8.0;
+        let dot_color = if active_dot {
+            theme::led::PHOSPHOR
+        } else {
+            theme::BORDER_HOVER
+        };
+        painter.circle_filled(Pos2::new(dot_x, rect.center().y), 2.5, dot_color);
+
+        painter.text(
+            Pos2::new(rect.left() + 14.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::monospace(10.0),
+            fg,
+        );
+    }
+
+    resp
+}
+
+fn mini_queue_row(ui: &mut Ui, idx: usize, title: &str, duration: &str) -> egui::Response {
+    let width = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+
+    if ui.is_rect_visible(rect) {
+        let hov = ui.ctx().animate_bool(resp.id, resp.hovered());
+        let painter = ui.painter();
+
+        if hov > 0.01 {
+            let bg = theme::lerp_color(Color32::TRANSPARENT, theme::led::BORDER, hov);
+            painter.rect_filled(rect, CornerRadius::same(theme::RADIUS_SM), bg);
+        }
+
+        let fg = theme::lerp_color(theme::led::PHOSPHOR_SOFT, theme::led::PHOSPHOR, hov);
+        let font = FontId::monospace(10.0);
+
+        let dur_galley = painter.layout_no_wrap(duration.to_owned(), font.clone(), theme::led::DIM);
+        let dur_w = dur_galley.size().x + 10.0;
+        painter.text(
+            Pos2::new(rect.right() - 4.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            duration,
+            font.clone(),
+            theme::led::DIM,
+        );
+
+        let clip = Rect::from_min_max(
+            Pos2::new(rect.left() + 4.0, rect.top()),
+            Pos2::new((rect.right() - dur_w).max(rect.left() + 16.0), rect.bottom()),
+        );
+        painter.with_clip_rect(clip).text(
+            Pos2::new(rect.left() + 4.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            format!("{:02}. {title}", idx + 1),
+            font,
+            fg,
+        );
+    }
+
+    resp
+}
+
 fn draw_visualizer(
-    ui: &mut egui::Ui,
+    ui: &mut Ui,
     vis: VisSnapshot,
     mode: VisualizerMode,
     size: Vec2,
     actions: &mut Vec<UiAction>,
 ) {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    if resp
-        .on_hover_text("Click to switch: Spectrum / Oscilloscope / Off")
-        .clicked()
-    {
+    let resp = resp
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text("Click to switch: Spectrum / Oscilloscope / Off");
+    if resp.clicked() {
         actions.push(UiAction::CycleVisualizerMode);
     }
 
+    let hov = ui.ctx().animate_bool(resp.id, resp.hovered());
     let painter = ui.painter();
-    painter.rect_filled(rect, 2.0, Color32::from_rgb(4, 8, 6));
+    painter.rect_filled(rect, CornerRadius::same(2), theme::led::SCREEN_WELL);
+    let border_col = theme::lerp_color(
+        theme::led::BORDER,
+        theme::led::PHOSPHOR.linear_multiply(0.55),
+        hov,
+    );
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(2),
+        Stroke::new(1.0_f32, border_col),
+        StrokeKind::Inside,
+    );
+
+    let inner = rect.shrink(1.5);
 
     match mode {
         VisualizerMode::Off => {
             painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
+                inner.center(),
+                Align2::CENTER_CENTER,
                 "VIS OFF",
                 FontId::monospace(8.5),
-                Color32::from_rgb(65, 85, 70),
+                theme::led::DIM,
             );
         }
         VisualizerMode::Spectrum => {
             let gap = 1.5_f32;
             let bar_w =
-                ((rect.width() - gap * (SPECTRUM_BARS as f32 - 1.0)) / SPECTRUM_BARS as f32)
+                ((inner.width() - gap * (SPECTRUM_BARS as f32 - 1.0)) / SPECTRUM_BARS as f32)
                     .max(1.5);
             for i in 0..SPECTRUM_BARS {
                 let level = vis.bars[i].clamp(0.0, 1.0);
                 let peak = vis.peaks[i].clamp(0.0, 1.0);
-                let h = (level * (rect.height() - 2.0)).max(1.0);
-                let x = rect.left() + i as f32 * (bar_w + gap);
+                let h = (level * (inner.height() - 1.0)).max(1.0);
+                let x = inner.left() + i as f32 * (bar_w + gap);
                 let bar_rect = Rect::from_min_max(
-                    Pos2::new(x, rect.bottom() - h),
-                    Pos2::new(x + bar_w, rect.bottom()),
+                    Pos2::new(x, inner.bottom() - h),
+                    Pos2::new(x + bar_w, inner.bottom()),
                 );
                 let color = if level > 0.82 {
-                    Color32::from_rgb(235, 70, 60)
+                    theme::led::PEAK_CLIP
                 } else if level > 0.55 {
-                    Color32::from_rgb(235, 210, 60)
+                    theme::led::PEAK_WARN
                 } else {
-                    WINAMP_GREEN
+                    theme::led::PHOSPHOR
                 };
                 painter.rect_filled(bar_rect, 0.5, color);
-                painter.rect_stroke(
-                    bar_rect,
-                    0.5,
-                    Stroke::new(0.5_f32, Color32::from_rgba_unmultiplied(0, 0, 0, 80)),
-                    StrokeKind::Inside,
-                );
 
-                // Classic Winamp falling peak-hold dot
                 if peak > 0.04 {
-                    let peak_y = (rect.bottom() - peak * (rect.height() - 2.0)).max(rect.top());
+                    let peak_y = (inner.bottom() - peak * (inner.height() - 1.0)).max(inner.top());
                     let cap = Rect::from_min_max(
                         Pos2::new(x, peak_y),
-                        Pos2::new(x + bar_w, (peak_y + 1.8).min(rect.bottom())),
+                        Pos2::new(x + bar_w, (peak_y + 1.5).min(inner.bottom())),
                     );
-                    painter.rect_filled(cap, 0.0, Color32::from_rgb(220, 245, 225));
+                    painter.rect_filled(cap, 0.0, theme::led::PEAK_CAP);
                 }
             }
         }
         VisualizerMode::Oscilloscope => {
-            let mid_y = rect.center().y;
-            let amp = rect.height() * 0.45;
-            let step = rect.width() / (WAVE_SAMPLES as f32 - 1.0);
-            let mut prev = Pos2::new(rect.left(), mid_y - vis.wave[0].clamp(-1.0, 1.0) * amp);
-            let stroke = Stroke::new(1.2_f32, WINAMP_GREEN);
-            for i in 1..WAVE_SAMPLES {
+            let mid_y = inner.center().y;
+            let amp = inner.height() * 0.44;
+            let step = inner.width() / (WAVE_SAMPLES as f32 - 1.0);
+            let mut prev = Pos2::new(inner.left(), mid_y - vis.wave[0].clamp(-1.0, 1.0) * amp);
+            let stroke = Stroke::new(1.25_f32, theme::led::PHOSPHOR);
+            for (i, &sample) in vis.wave.iter().enumerate().take(WAVE_SAMPLES).skip(1) {
                 let pt = Pos2::new(
-                    rect.left() + i as f32 * step,
-                    mid_y - vis.wave[i].clamp(-1.0, 1.0) * amp,
+                    inner.left() + i as f32 * step,
+                    mid_y - sample.clamp(-1.0, 1.0) * amp,
                 );
                 painter.line_segment([prev, pt], stroke);
                 prev = pt;
@@ -417,7 +588,7 @@ fn marquee_slice(text: &str, max_chars: usize, time_secs: f64) -> String {
     if chars.len() <= max_chars {
         return text.to_owned();
     }
-    let spacer = "   ***   ";
+    let spacer = "   ·   ";
     let mut looped = chars;
     looped.extend(spacer.chars());
     let offset = ((time_secs * 4.0) as usize) % looped.len();
