@@ -1,4 +1,6 @@
 /target
+/.vs
+/.agent
 **/*.rs.bk
 *.pdb
 .DS_Store

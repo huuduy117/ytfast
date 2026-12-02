@@ -4,12 +4,17 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{info, warn};
 use ytfast_audio::{AudioCommand, AudioEngine, AudioEvent, SpectrumTap};
-use ytfast_core::{Track, YouTubeLink};
+use ytfast_core::{AppDirs, LibraryDb, LibrarySnapshot, Settings, Track, YouTubeLink};
 use ytfast_youtube::YouTubeService;
+
+const HISTORY_LIMIT: usize = 50;
 
 pub enum BackendCommand {
     Search(String),
-    OpenLink { generation: u64, link: YouTubeLink },
+    OpenLink {
+        generation: u64,
+        link: YouTubeLink,
+    },
     PlayTrack {
         generation: u64,
         track: Track,
@@ -19,13 +24,49 @@ pub enum BackendCommand {
     Prefetch(String),
     FetchRelated(String),
     Audio(AudioCommand),
+    SaveSettings(Settings),
+    ToggleLike(Track),
+    RecordPlay(Track),
+    CreatePlaylist {
+        name: String,
+        source_url: Option<String>,
+        tracks: Vec<Track>,
+    },
+    DeletePlaylist(i64),
+    LoadLocalPlaylist(i64),
+    AddTrackToPlaylist {
+        playlist_id: i64,
+        track: Track,
+    },
+    RemoveTrackFromPlaylist {
+        playlist_id: i64,
+        index: usize,
+    },
 }
 
 pub enum BackendEvent {
-    SearchResults { query: String, tracks: Vec<Track> },
-    PlaylistLoaded { title: String, tracks: Vec<Track> },
-    TrackMetadata { generation: u64, track: Track },
-    RelatedLoaded { seed_id: String, tracks: Vec<Track> },
+    SearchResults {
+        query: String,
+        tracks: Vec<Track>,
+    },
+    PlaylistLoaded {
+        title: String,
+        source_url: String,
+        tracks: Vec<Track>,
+    },
+    TrackMetadata {
+        generation: u64,
+        track: Track,
+    },
+    RelatedLoaded {
+        seed_id: String,
+        tracks: Vec<Track>,
+    },
+    LibraryUpdated(LibrarySnapshot),
+    LocalPlaylistTracks {
+        playlist_id: i64,
+        tracks: Vec<Track>,
+    },
     Audio(AudioEvent),
     Error(String),
 }
@@ -35,10 +76,18 @@ pub struct Backend {
     cmd_tx: tokio_mpsc::UnboundedSender<BackendCommand>,
     event_rx: mpsc::Receiver<BackendEvent>,
     spectrum: Arc<SpectrumTap>,
+    pub initial_settings: Settings,
+    pub initial_library: LibrarySnapshot,
 }
 
 impl Backend {
     pub fn start(ctx: egui::Context) -> anyhow::Result<Self> {
+        let dirs = AppDirs::resolve();
+        let initial_settings = Settings::load(&dirs.settings_path());
+        let db = LibraryDb::open(&dirs.library_db_path())?;
+        let initial_library = db.snapshot(HISTORY_LIMIT).unwrap_or_default();
+        let db = Arc::new(Mutex::new(db));
+
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -55,15 +104,160 @@ impl Backend {
             let _ = audio_event_tx.send(BackendEvent::Audio(ev));
             audio_ctx.request_repaint();
         }));
+        // Apply persisted audio preferences right away.
+        audio.send(AudioCommand::SetVolume(initial_settings.volume));
+        audio.send(AudioCommand::SetMuted(initial_settings.muted));
+        audio.send(AudioCommand::SetEq(initial_settings.eq));
         let spectrum = audio.spectrum();
 
         let latest_play_gen = Arc::new(Mutex::new(0u64));
+        let settings_path = Arc::new(dirs.settings_path());
 
         runtime.spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
                     BackendCommand::Audio(audio_cmd) => {
                         audio.send(audio_cmd);
+                    }
+                    BackendCommand::SaveSettings(settings) => {
+                        let path = settings_path.clone();
+                        tokio::task::spawn_blocking(move || {
+                            if let Err(e) = settings.save_atomic(&path) {
+                                warn!("Failed to save settings: {e}");
+                            }
+                        });
+                    }
+                    BackendCommand::ToggleLike(track) => {
+                        let db = db.clone();
+                        let tx = event_tx.clone();
+                        let ctx = ctx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            if let Ok(guard) = db.lock() {
+                                if let Err(e) = guard.toggle_like(&track) {
+                                    warn!("toggle_like failed: {e}");
+                                }
+                                if let Ok(snap) = guard.snapshot(HISTORY_LIMIT) {
+                                    let _ = tx.send(BackendEvent::LibraryUpdated(snap));
+                                    ctx.request_repaint();
+                                }
+                            }
+                        });
+                    }
+                    BackendCommand::RecordPlay(track) => {
+                        let db = db.clone();
+                        let tx = event_tx.clone();
+                        let ctx = ctx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            if let Ok(guard) = db.lock() {
+                                if let Err(e) = guard.record_play(&track) {
+                                    warn!("record_play failed: {e}");
+                                }
+                                if let Ok(snap) = guard.snapshot(HISTORY_LIMIT) {
+                                    let _ = tx.send(BackendEvent::LibraryUpdated(snap));
+                                    ctx.request_repaint();
+                                }
+                            }
+                        });
+                    }
+                    BackendCommand::CreatePlaylist {
+                        name,
+                        source_url,
+                        tracks,
+                    } => {
+                        let db = db.clone();
+                        let tx = event_tx.clone();
+                        let ctx = ctx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            if let Ok(mut guard) = db.lock() {
+                                let res = if tracks.is_empty() {
+                                    guard.create_playlist(&name, source_url.as_deref())
+                                } else {
+                                    guard.create_playlist_with_tracks(
+                                        &name,
+                                        source_url.as_deref(),
+                                        &tracks,
+                                    )
+                                };
+                                if let Err(e) = res {
+                                    let _ = tx.send(BackendEvent::Error(format!(
+                                        "Create playlist failed: {e}"
+                                    )));
+                                } else if let Ok(snap) = guard.snapshot(HISTORY_LIMIT) {
+                                    let _ = tx.send(BackendEvent::LibraryUpdated(snap));
+                                }
+                                ctx.request_repaint();
+                            }
+                        });
+                    }
+                    BackendCommand::DeletePlaylist(playlist_id) => {
+                        let db = db.clone();
+                        let tx = event_tx.clone();
+                        let ctx = ctx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            if let Ok(guard) = db.lock() {
+                                let _ = guard.delete_playlist(playlist_id);
+                                if let Ok(snap) = guard.snapshot(HISTORY_LIMIT) {
+                                    let _ = tx.send(BackendEvent::LibraryUpdated(snap));
+                                    ctx.request_repaint();
+                                }
+                            }
+                        });
+                    }
+                    BackendCommand::LoadLocalPlaylist(playlist_id) => {
+                        let db = db.clone();
+                        let tx = event_tx.clone();
+                        let ctx = ctx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            if let Ok(guard) = db.lock() {
+                                if let Ok(tracks) = guard.playlist_tracks(playlist_id) {
+                                    let _ = tx.send(BackendEvent::LocalPlaylistTracks {
+                                        playlist_id,
+                                        tracks,
+                                    });
+                                    ctx.request_repaint();
+                                }
+                            }
+                        });
+                    }
+                    BackendCommand::AddTrackToPlaylist { playlist_id, track } => {
+                        let db = db.clone();
+                        let tx = event_tx.clone();
+                        let ctx = ctx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            if let Ok(guard) = db.lock() {
+                                let _ = guard.add_track_to_playlist(playlist_id, &track);
+                                if let Ok(snap) = guard.snapshot(HISTORY_LIMIT) {
+                                    let _ = tx.send(BackendEvent::LibraryUpdated(snap));
+                                }
+                                if let Ok(tracks) = guard.playlist_tracks(playlist_id) {
+                                    let _ = tx.send(BackendEvent::LocalPlaylistTracks {
+                                        playlist_id,
+                                        tracks,
+                                    });
+                                }
+                                ctx.request_repaint();
+                            }
+                        });
+                    }
+                    BackendCommand::RemoveTrackFromPlaylist { playlist_id, index } => {
+                        let db = db.clone();
+                        let tx = event_tx.clone();
+                        let ctx = ctx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            if let Ok(mut guard) = db.lock() {
+                                let _ = guard.remove_playlist_item(playlist_id, index);
+                                if let Ok(snap) = guard.snapshot(HISTORY_LIMIT) {
+                                    let _ = tx.send(BackendEvent::LibraryUpdated(snap));
+                                }
+                                if let Ok(tracks) = guard.playlist_tracks(playlist_id) {
+                                    let _ = tx.send(BackendEvent::LocalPlaylistTracks {
+                                        playlist_id,
+                                        tracks,
+                                    });
+                                }
+                                ctx.request_repaint();
+                            }
+                        });
                     }
                     BackendCommand::Search(query) => {
                         let yt = yt.clone();
@@ -95,10 +289,14 @@ impl Backend {
                         tokio::spawn(async move {
                             match link {
                                 YouTubeLink::Playlist { playlist_id } => {
+                                    let source_url = format!(
+                                        "https://www.youtube.com/playlist?list={playlist_id}"
+                                    );
                                     match yt.fetch_playlist(&playlist_id).await {
                                         Ok((title, tracks)) => {
                                             let _ = tx.send(BackendEvent::PlaylistLoaded {
                                                 title,
+                                                source_url,
                                                 tracks,
                                             });
                                         }
@@ -221,6 +419,8 @@ impl Backend {
             cmd_tx,
             event_rx,
             spectrum,
+            initial_settings,
+            initial_library,
         })
     }
 

@@ -1,5 +1,6 @@
 pub mod eq_panel;
 pub mod mini_player;
+pub mod sidebar;
 
 use egui::{Color32, CornerRadius, Stroke, Visuals};
 use ytfast_core::{EqPreset, EqSettings, Track};
@@ -27,8 +28,17 @@ pub fn apply_theme(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActiveView {
+    Search,
+    Liked,
+    History,
+    LocalPlaylist(i64),
+}
+
 #[derive(Clone, Debug)]
 pub enum UiAction {
+    SelectView(ActiveView),
     SubmitQuery(String),
     PlayFromList { tracks: Vec<Track>, index: usize },
     PlayNext(Track),
@@ -36,6 +46,12 @@ pub enum UiAction {
     JumpToQueue(usize),
     RemoveFromQueue(usize),
     ClearQueue,
+    ToggleLike(Track),
+    CreatePlaylist(String),
+    SaveImportedPlaylist,
+    DeletePlaylist(i64),
+    AddTrackToPlaylist { playlist_id: i64, track: Track },
+    RemoveTrackFromPlaylist { playlist_id: i64, index: usize },
     TogglePlayPause,
     Stop,
     NextTrack,
@@ -45,6 +61,7 @@ pub enum UiAction {
     ToggleMute,
     CycleRepeat,
     ToggleAutoplay,
+    ToggleCloseToTray,
     UpdateEq(EqSettings),
     ApplyEqPreset(EqPreset),
     ToggleEqPanel,

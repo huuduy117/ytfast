@@ -18,3 +18,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 egui = "0.31"
+tray-icon = "0.20"
+souvlaki = "0.8"
+global-hotkey = "0.7"
+raw-window-handle = "0.6"

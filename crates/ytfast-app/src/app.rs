@@ -3,23 +3,30 @@ use std::time::Duration;
 use egui::{Color32, Key, Modifiers, RichText, ScrollArea, Slider, Vec2};
 use ytfast_audio::{AudioCommand, AudioEvent};
 use ytfast_core::{
-    EqSettings, PlayQueue, PlaybackPhase, PlaybackSnapshot, Track, model::format_time,
-    parse_youtube_link,
+    LibrarySnapshot, PlayQueue, PlaybackPhase, PlaybackSnapshot, Settings, Track,
+    model::format_time, parse_youtube_link,
 };
 
 use crate::backend::{Backend, BackendCommand, BackendEvent};
-use crate::ui::{self, ACCENT, BG_SURFACE, TEXT_MUTED, UiAction, WINAMP_GREEN};
+use crate::platform::{PlatformEvent, PlatformHost};
+use crate::ui::{self, ACCENT, ActiveView, BG_SURFACE, TEXT_MUTED, UiAction, WINAMP_GREEN};
 
-const MAIN_WINDOW_SIZE: [f32; 2] = [1020.0, 660.0];
+const MAIN_WINDOW_SIZE: [f32; 2] = [1140.0, 680.0];
 
 pub struct YtFastApp {
     backend: Backend,
+    platform: PlatformHost,
+    settings: Settings,
+    library: LibrarySnapshot,
     queue: PlayQueue,
     snapshot: PlaybackSnapshot,
-    eq: EqSettings,
+    active_view: ActiveView,
     search_input: String,
-    active_list_title: String,
-    displayed_tracks: Vec<Track>,
+    new_playlist_name: String,
+    search_title: String,
+    search_tracks: Vec<Track>,
+    imported_playlist: Option<(String, String)>,
+    active_local_playlist_tracks: Vec<Track>,
     loading_search: bool,
     status_notice: Option<String>,
     generation: u64,
@@ -28,25 +35,42 @@ pub struct YtFastApp {
     show_eq: bool,
     mini_mode: bool,
     shade_mode: bool,
-    always_on_top: bool,
+    window_hidden: bool,
+    force_quit: bool,
 }
 
 impl YtFastApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         ui::apply_theme(&cc.egui_ctx);
         let backend = Backend::start(cc.egui_ctx.clone()).expect("failed to start ytfast backend");
+        let platform = PlatformHost::init(cc);
+        let settings = backend.initial_settings.clone();
+        let library = backend.initial_library.clone();
+
+        let mut queue = PlayQueue::default();
+        queue.repeat = settings.repeat;
+        queue.autoplay = settings.autoplay;
+
+        let snapshot = PlaybackSnapshot {
+            volume: settings.volume,
+            muted: settings.muted,
+            ..Default::default()
+        };
 
         Self {
             backend,
-            queue: PlayQueue::default(),
-            snapshot: PlaybackSnapshot {
-                volume: 0.8,
-                ..Default::default()
-            },
-            eq: EqSettings::default(),
+            platform,
+            settings,
+            library,
+            queue,
+            snapshot,
+            active_view: ActiveView::Search,
             search_input: String::new(),
-            active_list_title: "Search YouTube or paste a video / playlist link".to_owned(),
-            displayed_tracks: Vec::new(),
+            new_playlist_name: String::new(),
+            search_title: "Search YouTube or paste a video / playlist link".to_owned(),
+            search_tracks: Vec::new(),
+            imported_playlist: None,
+            active_local_playlist_tracks: Vec::new(),
             loading_search: false,
             status_notice: None,
             generation: 0,
@@ -55,7 +79,56 @@ impl YtFastApp {
             show_eq: false,
             mini_mode: false,
             shade_mode: false,
-            always_on_top: false,
+            window_hidden: false,
+            force_quit: false,
+        }
+    }
+
+    fn persist_settings(&self) {
+        self.backend
+            .send(BackendCommand::SaveSettings(self.settings.clone()));
+    }
+
+    fn drain_platform_events(&mut self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
+        for ev in self.platform.poll_events() {
+            match ev {
+                PlatformEvent::ShowWindow => {
+                    self.window_hidden = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                PlatformEvent::TogglePlayPause => actions.push(UiAction::TogglePlayPause),
+                PlatformEvent::Play => {
+                    if self.snapshot.phase != PlaybackPhase::Playing {
+                        actions.push(UiAction::TogglePlayPause);
+                    }
+                }
+                PlatformEvent::Pause => {
+                    if self.snapshot.phase == PlaybackPhase::Playing {
+                        actions.push(UiAction::TogglePlayPause);
+                    }
+                }
+                PlatformEvent::Stop => actions.push(UiAction::Stop),
+                PlatformEvent::NextTrack => actions.push(UiAction::NextTrack),
+                PlatformEvent::PreviousTrack => actions.push(UiAction::PreviousTrack),
+                PlatformEvent::VolumeDelta(delta) => {
+                    let next = (self.snapshot.volume + delta).clamp(0.0, 1.0);
+                    actions.push(UiAction::SetVolume(next));
+                }
+                PlatformEvent::ToggleMiniMode => {
+                    if self.window_hidden {
+                        self.window_hidden = false;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                    actions.push(UiAction::ToggleMiniMode);
+                }
+                PlatformEvent::Quit => {
+                    self.persist_settings();
+                    self.force_quit = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
         }
     }
 
@@ -64,17 +137,25 @@ impl YtFastApp {
             match event {
                 BackendEvent::SearchResults { query, tracks } => {
                     self.loading_search = false;
-                    self.active_list_title = format!("Search: \"{query}\" ({} tracks)", tracks.len());
-                    self.displayed_tracks = tracks;
+                    self.search_title = format!("Search: \"{query}\" ({} tracks)", tracks.len());
+                    self.search_tracks = tracks;
+                    self.imported_playlist = None;
+                    self.active_view = ActiveView::Search;
                     self.status_notice = None;
                 }
-                BackendEvent::PlaylistLoaded { title, tracks } => {
+                BackendEvent::PlaylistLoaded {
+                    title,
+                    source_url,
+                    tracks,
+                } => {
                     self.loading_search = false;
-                    self.active_list_title = format!("Playlist: {title} ({} tracks)", tracks.len());
+                    self.search_title = format!("Playlist: {title} ({} tracks)", tracks.len());
+                    self.imported_playlist = Some((title, source_url));
+                    self.active_view = ActiveView::Search;
                     if let Some(first) = self.queue.replace_with_list(tracks.clone(), 0) {
                         self.start_playback(first, None, false);
                     }
-                    self.displayed_tracks = tracks;
+                    self.search_tracks = tracks;
                     self.status_notice = None;
                 }
                 BackendEvent::TrackMetadata { generation, track } => {
@@ -82,6 +163,7 @@ impl YtFastApp {
                         if self.queue.current().map(|t| t.id.as_str()) != Some(track.id.as_str()) {
                             self.queue.play_now(track.clone());
                         }
+                        self.backend.send(BackendCommand::RecordPlay(track.clone()));
                         self.maybe_fetch_autoplay(&track.id);
                     }
                 }
@@ -91,6 +173,23 @@ impl YtFastApp {
                     {
                         self.queue.append_autoplay_tracks(tracks);
                         self.maybe_prefetch_next();
+                    }
+                }
+                BackendEvent::LibraryUpdated(snapshot) => {
+                    if let ActiveView::LocalPlaylist(id) = self.active_view {
+                        if !snapshot.playlists.iter().any(|p| p.id == id) {
+                            self.active_view = ActiveView::Search;
+                            self.active_local_playlist_tracks.clear();
+                        }
+                    }
+                    self.library = snapshot;
+                }
+                BackendEvent::LocalPlaylistTracks {
+                    playlist_id,
+                    tracks,
+                } => {
+                    if self.active_view == ActiveView::LocalPlaylist(playlist_id) {
+                        self.active_local_playlist_tracks = tracks;
                     }
                 }
                 BackendEvent::Audio(audio_ev) => match audio_ev {
@@ -135,6 +234,7 @@ impl YtFastApp {
                 }
             }
         }
+        self.platform.sync_media(self.queue.current(), &self.snapshot);
     }
 
     fn start_playback(&mut self, track: Track, start_secs: Option<f64>, force_refresh: bool) {
@@ -154,6 +254,7 @@ impl YtFastApp {
         });
         self.maybe_fetch_autoplay(&track_id);
         self.maybe_prefetch_next();
+        self.platform.sync_media(self.queue.current(), &self.snapshot);
     }
 
     fn maybe_fetch_autoplay(&mut self, current_id: &str) {
@@ -188,12 +289,19 @@ impl YtFastApp {
     fn apply_actions(&mut self, ctx: &egui::Context, actions: Vec<UiAction>) {
         for action in actions {
             match action {
+                UiAction::SelectView(view) => {
+                    if let ActiveView::LocalPlaylist(id) = view {
+                        self.backend.send(BackendCommand::LoadLocalPlaylist(id));
+                    }
+                    self.active_view = view;
+                }
                 UiAction::SubmitQuery(raw) => {
                     let q = raw.trim().to_owned();
                     if q.is_empty() {
                         continue;
                     }
                     self.status_notice = None;
+                    self.active_view = ActiveView::Search;
                     if let Some(link) = parse_youtube_link(&q) {
                         self.loading_search = true;
                         self.generation += 1;
@@ -211,12 +319,8 @@ impl YtFastApp {
                         self.start_playback(first, None, false);
                     }
                 }
-                UiAction::PlayNext(track) => {
-                    self.queue.play_next(track);
-                }
-                UiAction::Enqueue(track) => {
-                    self.queue.enqueue(track);
-                }
+                UiAction::PlayNext(track) => self.queue.play_next(track),
+                UiAction::Enqueue(track) => self.queue.enqueue(track),
                 UiAction::JumpToQueue(idx) => {
                     if let Some(track) = self.queue.jump_to_upcoming(idx) {
                         self.start_playback(track, None, false);
@@ -225,8 +329,47 @@ impl YtFastApp {
                 UiAction::RemoveFromQueue(idx) => {
                     self.queue.remove_upcoming(idx);
                 }
-                UiAction::ClearQueue => {
-                    self.queue.clear_upcoming();
+                UiAction::ClearQueue => self.queue.clear_upcoming(),
+                UiAction::ToggleLike(track) => {
+                    // Optimistic heart toggle before SQLite write completes.
+                    if self.library.liked_ids.contains(&track.id) {
+                        self.library.liked_ids.remove(&track.id);
+                    } else {
+                        self.library.liked_ids.insert(track.id.clone());
+                    }
+                    self.backend.send(BackendCommand::ToggleLike(track));
+                }
+                UiAction::CreatePlaylist(name) => {
+                    self.backend.send(BackendCommand::CreatePlaylist {
+                        name,
+                        source_url: None,
+                        tracks: Vec::new(),
+                    });
+                }
+                UiAction::SaveImportedPlaylist => {
+                    if let Some((title, source_url)) = self.imported_playlist.take() {
+                        self.backend.send(BackendCommand::CreatePlaylist {
+                            name: title,
+                            source_url: Some(source_url),
+                            tracks: self.search_tracks.clone(),
+                        });
+                        self.status_notice = Some("Saved playlist to local library.".to_owned());
+                    }
+                }
+                UiAction::DeletePlaylist(id) => {
+                    self.backend.send(BackendCommand::DeletePlaylist(id));
+                }
+                UiAction::AddTrackToPlaylist { playlist_id, track } => {
+                    self.backend.send(BackendCommand::AddTrackToPlaylist {
+                        playlist_id,
+                        track,
+                    });
+                }
+                UiAction::RemoveTrackFromPlaylist { playlist_id, index } => {
+                    self.backend.send(BackendCommand::RemoveTrackFromPlaylist {
+                        playlist_id,
+                        index,
+                    });
                 }
                 UiAction::TogglePlayPause => match self.snapshot.phase {
                     PlaybackPhase::Playing => {
@@ -269,43 +412,54 @@ impl YtFastApp {
                         .send(BackendCommand::Audio(AudioCommand::Seek(pos)));
                 }
                 UiAction::SetVolume(vol) => {
-                    self.snapshot.volume = vol.clamp(0.0, 1.0);
+                    let clamped = vol.clamp(0.0, 1.0);
+                    self.snapshot.volume = clamped;
+                    self.settings.volume = clamped;
                     self.backend
-                        .send(BackendCommand::Audio(AudioCommand::SetVolume(
-                            self.snapshot.volume,
-                        )));
+                        .send(BackendCommand::Audio(AudioCommand::SetVolume(clamped)));
+                    self.persist_settings();
                 }
                 UiAction::ToggleMute => {
                     self.snapshot.muted = !self.snapshot.muted;
+                    self.settings.muted = self.snapshot.muted;
                     self.backend
                         .send(BackendCommand::Audio(AudioCommand::SetMuted(
                             self.snapshot.muted,
                         )));
+                    self.persist_settings();
                 }
                 UiAction::CycleRepeat => {
                     self.queue.repeat = self.queue.repeat.cycle();
+                    self.settings.repeat = self.queue.repeat;
+                    self.persist_settings();
                 }
                 UiAction::ToggleAutoplay => {
                     self.queue.autoplay = !self.queue.autoplay;
+                    self.settings.autoplay = self.queue.autoplay;
+                    self.persist_settings();
                     if self.queue.autoplay {
                         if let Some(id) = self.queue.current().map(|t| t.id.clone()) {
                             self.maybe_fetch_autoplay(&id);
                         }
                     }
                 }
-                UiAction::UpdateEq(settings) => {
-                    self.eq = settings.clamped();
+                UiAction::ToggleCloseToTray => {
+                    self.settings.close_to_tray = !self.settings.close_to_tray;
+                    self.persist_settings();
+                }
+                UiAction::UpdateEq(eq) => {
+                    self.settings.eq = eq.clamped();
                     self.backend
-                        .send(BackendCommand::Audio(AudioCommand::SetEq(self.eq)));
+                        .send(BackendCommand::Audio(AudioCommand::SetEq(self.settings.eq)));
+                    self.persist_settings();
                 }
                 UiAction::ApplyEqPreset(preset) => {
-                    self.eq.apply_preset(preset);
+                    self.settings.eq.apply_preset(preset);
                     self.backend
-                        .send(BackendCommand::Audio(AudioCommand::SetEq(self.eq)));
+                        .send(BackendCommand::Audio(AudioCommand::SetEq(self.settings.eq)));
+                    self.persist_settings();
                 }
-                UiAction::ToggleEqPanel => {
-                    self.show_eq = !self.show_eq;
-                }
+                UiAction::ToggleEqPanel => self.show_eq = !self.show_eq,
                 UiAction::ToggleMiniMode => {
                     self.mini_mode = !self.mini_mode;
                     if !self.mini_mode {
@@ -318,11 +472,13 @@ impl YtFastApp {
                     self.sync_window_chrome(ctx);
                 }
                 UiAction::ToggleAlwaysOnTop => {
-                    self.always_on_top = !self.always_on_top;
+                    self.settings.always_on_top = !self.settings.always_on_top;
+                    self.persist_settings();
                     self.sync_window_chrome(ctx);
                 }
             }
         }
+        self.platform.sync_media(self.queue.current(), &self.snapshot);
     }
 
     fn sync_window_chrome(&self, ctx: &egui::Context) {
@@ -334,11 +490,13 @@ impl YtFastApp {
             };
             ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::from(size)));
-            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if self.always_on_top {
-                egui::WindowLevel::AlwaysOnTop
-            } else {
-                egui::WindowLevel::Normal
-            }));
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                if self.settings.always_on_top {
+                    egui::WindowLevel::AlwaysOnTop
+                } else {
+                    egui::WindowLevel::Normal
+                },
+            ));
         } else {
             ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::from(
@@ -400,7 +558,7 @@ impl YtFastApp {
                 });
                 if let Some(err) = &self.status_notice {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(err).color(Color32::from_rgb(255, 130, 120)));
+                    ui.label(RichText::new(err).color(Color32::from_rgb(255, 160, 120)));
                 }
             });
 
@@ -409,26 +567,39 @@ impl YtFastApp {
             .frame(egui::Frame::new().fill(BG_SURFACE).inner_margin(10.0))
             .show(ctx, |ui| {
                 if self.show_eq {
-                    ui::eq_panel::draw(ui, self.eq, actions);
+                    ui::eq_panel::draw(ui, self.settings.eq, actions);
                     ui.separator();
                 }
 
-                let current = self.queue.current();
+                let current = self.queue.current().cloned();
                 ui.horizontal(|ui| {
-                    // Left: track title & channel
-                    ui.allocate_ui(Vec2::new(260.0, 40.0), |ui| {
-                        ui.vertical(|ui| {
-                            if let Some(track) = current {
-                                ui.add(
-                                    egui::Label::new(RichText::new(&track.title).strong())
+                    // Left: track title & channel + Like button
+                    ui.allocate_ui(Vec2::new(280.0, 42.0), |ui| {
+                        ui.horizontal(|ui| {
+                            if let Some(track) = &current {
+                                let liked = self.library.liked_ids.contains(&track.id);
+                                let heart = if liked {
+                                    RichText::new("♥").color(ACCENT)
+                                } else {
+                                    RichText::new("♡").color(TEXT_MUTED)
+                                };
+                                if ui.small_button(heart).on_hover_text("Like / Unlike").clicked() {
+                                    actions.push(UiAction::ToggleLike(track.clone()));
+                                }
+                                ui.vertical(|ui| {
+                                    ui.add(
+                                        egui::Label::new(RichText::new(&track.title).strong())
+                                            .truncate(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&track.channel)
+                                                .size(11.5)
+                                                .color(TEXT_MUTED),
+                                        )
                                         .truncate(),
-                                );
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&track.channel).size(11.5).color(TEXT_MUTED),
-                                    )
-                                    .truncate(),
-                                );
+                                    );
+                                });
                             } else {
                                 ui.label(RichText::new("Nothing playing").color(TEXT_MUTED));
                             }
@@ -463,7 +634,11 @@ impl YtFastApp {
                         let total = self
                             .snapshot
                             .duration_secs
-                            .or_else(|| current.and_then(|t| t.duration_secs.map(|d| d as f64)))
+                            .or_else(|| {
+                                current
+                                    .as_ref()
+                                    .and_then(|t| t.duration_secs.map(|d| d as f64))
+                            })
                             .unwrap_or(1.0)
                             .max(1.0);
                         let mut pos = self.snapshot.position_secs.clamp(0.0, total);
@@ -496,7 +671,10 @@ impl YtFastApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let mut vol = self.snapshot.volume;
                         if ui
-                            .add_sized([90.0, 18.0], Slider::new(&mut vol, 0.0..=1.0).show_value(false))
+                            .add_sized(
+                                [90.0, 18.0],
+                                Slider::new(&mut vol, 0.0..=1.0).show_value(false),
+                            )
                             .changed()
                         {
                             actions.push(UiAction::SetVolume(vol));
@@ -505,7 +683,7 @@ impl YtFastApp {
                         if ui.small_button(mute_lbl).clicked() {
                             actions.push(UiAction::ToggleMute);
                         }
-                        let eq_lbl = if self.eq.enabled {
+                        let eq_lbl = if self.settings.eq.enabled {
                             RichText::new("EQ ON").color(WINAMP_GREEN)
                         } else {
                             RichText::new("EQ")
@@ -517,11 +695,27 @@ impl YtFastApp {
                 });
             });
 
+        // Left panel: Library & Local Playlists
+        egui::SidePanel::left("library_sidebar")
+            .resizable(true)
+            .default_width(215.0)
+            .min_width(180.0)
+            .show(ctx, |ui| {
+                ui::sidebar::draw(
+                    ui,
+                    &self.active_view,
+                    &self.library,
+                    &mut self.new_playlist_name,
+                    self.settings.close_to_tray,
+                    actions,
+                );
+            });
+
         // Right panel: Queue + Autoplay
         egui::SidePanel::right("queue_panel")
             .resizable(true)
-            .default_width(280.0)
-            .min_width(220.0)
+            .default_width(265.0)
+            .min_width(210.0)
             .show(ctx, |ui| {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -573,12 +767,50 @@ impl YtFastApp {
                 });
             });
 
-        // Central panel: Search results / Playlist tracks
+        // Central panel: Search / Liked / History / Local Playlist
+        let (heading, tracks, local_pl_id): (String, Vec<Track>, Option<i64>) =
+            match self.active_view {
+                ActiveView::Search => (self.search_title.clone(), self.search_tracks.clone(), None),
+                ActiveView::Liked => (
+                    format!("Liked Songs ({})", self.library.liked.len()),
+                    self.library.liked.clone(),
+                    None,
+                ),
+                ActiveView::History => (
+                    format!("Recent History ({})", self.library.history.len()),
+                    self.library.history.clone(),
+                    None,
+                ),
+                ActiveView::LocalPlaylist(id) => {
+                    let name = self
+                        .library
+                        .playlists
+                        .iter()
+                        .find(|p| p.id == id)
+                        .map(|p| p.name.as_str())
+                        .unwrap_or("Playlist");
+                    (
+                        format!("{name} ({})", self.active_local_playlist_tracks.len()),
+                        self.active_local_playlist_tracks.clone(),
+                        Some(id),
+                    )
+                }
+            };
+
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.heading(&self.active_list_title);
-                if self.loading_search {
+                ui.heading(&heading);
+                if self.loading_search && self.active_view == ActiveView::Search {
                     ui.spinner();
+                }
+                if self.active_view == ActiveView::Search && self.imported_playlist.is_some() {
+                    if ui
+                        .button("Save to Library")
+                        .on_hover_text("Save this YouTube playlist to your local SQLite library")
+                        .clicked()
+                    {
+                        actions.push(UiAction::SaveImportedPlaylist);
+                    }
                 }
             });
             ui.separator();
@@ -586,27 +818,41 @@ impl YtFastApp {
             ScrollArea::vertical()
                 .id_salt("tracks_scroll")
                 .show(ui, |ui| {
-                    if self.displayed_tracks.is_empty() && !self.loading_search {
+                    if tracks.is_empty() && !self.loading_search {
                         ui.add_space(24.0);
-                        ui.label(
-                            RichText::new(
+                        let empty_msg = match self.active_view {
+                            ActiveView::Search => {
                                 "Type a song name above or paste any YouTube / YouTube Music URL.\n\
-                                 Press Space to Play/Pause, Ctrl+M for the Winamp Mini-Player.",
-                            )
-                            .color(TEXT_MUTED),
-                        );
+                                 Global gaming hotkeys: Ctrl+Alt + Space (Play/Pause), Left/Right (Skip), Up/Down (Volume)."
+                            }
+                            ActiveView::Liked => "No liked songs yet. Click ♡ on any track.",
+                            ActiveView::History => "Songs you play will appear here automatically.",
+                            ActiveView::LocalPlaylist(_) => {
+                                "This playlist is empty. Click +PL on any search result to add songs."
+                            }
+                        };
+                        ui.label(RichText::new(empty_msg).color(TEXT_MUTED));
                         return;
                     }
 
                     let current_id = self.queue.current().map(|t| t.id.as_str());
-                    for (idx, track) in self.displayed_tracks.iter().enumerate() {
+                    for (idx, track) in tracks.iter().enumerate() {
                         let is_playing = current_id == Some(track.id.as_str());
+                        let is_liked = self.library.liked_ids.contains(&track.id);
                         ui.horizontal(|ui| {
                             if ui.button(if is_playing { "*" } else { ">" }).clicked() {
                                 actions.push(UiAction::PlayFromList {
-                                    tracks: self.displayed_tracks.clone(),
+                                    tracks: tracks.clone(),
                                     index: idx,
                                 });
+                            }
+                            let heart = if is_liked {
+                                RichText::new("♥").color(ACCENT)
+                            } else {
+                                RichText::new("♡").color(TEXT_MUTED)
+                            };
+                            if ui.small_button(heart).clicked() {
+                                actions.push(UiAction::ToggleLike(track.clone()));
                             }
                             ui.vertical(|ui| {
                                 let title = if is_playing {
@@ -628,6 +874,31 @@ impl YtFastApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
+                                    if let Some(pl_id) = local_pl_id {
+                                        if ui
+                                            .small_button("x")
+                                            .on_hover_text("Remove from playlist")
+                                            .clicked()
+                                        {
+                                            actions.push(UiAction::RemoveTrackFromPlaylist {
+                                                playlist_id: pl_id,
+                                                index: idx,
+                                            });
+                                        }
+                                    }
+                                    if !self.library.playlists.is_empty() {
+                                        ui.menu_button("+PL", |ui| {
+                                            for pl in &self.library.playlists {
+                                                if ui.button(&pl.name).clicked() {
+                                                    actions.push(UiAction::AddTrackToPlaylist {
+                                                        playlist_id: pl.id,
+                                                        track: track.clone(),
+                                                    });
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                        });
+                                    }
                                     if ui
                                         .small_button("+Q")
                                         .on_hover_text("Add to end of queue")
@@ -654,29 +925,41 @@ impl YtFastApp {
 
 impl eframe::App for YtFastApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Intercept window close (X) and hide to System Tray for 0% GPU while gaming.
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.settings.close_to_tray
+            && !self.force_quit
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.window_hidden = true;
+        }
+
         self.drain_backend_events();
 
         let mut actions = Vec::new();
-        self.handle_shortcuts(ctx, &mut actions);
+        self.drain_platform_events(ctx, &mut actions);
+        if !self.window_hidden {
+            self.handle_shortcuts(ctx, &mut actions);
 
-        if self.mini_mode {
-            let spectrum = self.backend.spectrum().snapshot();
-            ui::mini_player::draw(
-                ctx,
-                self.queue.current(),
-                &self.snapshot,
-                spectrum,
-                self.shade_mode,
-                self.always_on_top,
-                self.eq.enabled,
-                &mut actions,
-            );
-            // Repaint smoothly (~30fps) only while actively playing in expanded Winamp mode.
-            if !self.shade_mode && self.snapshot.phase == PlaybackPhase::Playing {
-                ctx.request_repaint_after(Duration::from_millis(33));
+            if self.mini_mode {
+                let spectrum = self.backend.spectrum().snapshot();
+                ui::mini_player::draw(
+                    ctx,
+                    self.queue.current(),
+                    &self.snapshot,
+                    spectrum,
+                    self.shade_mode,
+                    self.settings.always_on_top,
+                    self.settings.eq.enabled,
+                    &mut actions,
+                );
+                if !self.shade_mode && self.snapshot.phase == PlaybackPhase::Playing {
+                    ctx.request_repaint_after(Duration::from_millis(33));
+                }
+            } else {
+                self.draw_main_window(ctx, &mut actions);
             }
-        } else {
-            self.draw_main_window(ctx, &mut actions);
         }
 
         if !actions.is_empty() {

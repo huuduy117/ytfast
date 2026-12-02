@@ -2,6 +2,7 @@
 
 mod app;
 mod backend;
+mod platform;
 mod ui;
 
 use anyhow::Result;
@@ -17,7 +18,7 @@ fn main() -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("ytfast")
-            .with_inner_size([1020.0, 660.0])
+            .with_inner_size([1140.0, 680.0])
             .with_min_inner_size([320.0, 40.0]),
         ..Default::default()
     };
