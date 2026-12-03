@@ -36,8 +36,11 @@ Native Rust desktop YouTube audio player & Winamp-style mini-deck built for mini
   - `eq.rs` — 10-band peaking biquad `EqProcessor` (compacted active bands, flat passthrough, stereo balance, mono downmix).
   - `limiter.rs` — 8 ms `LookaheadLimiter` preventing EQ-boost clipping.
   - `vis.rs` — Lock-free `SpectrumTap` (precomputed 128-pt Hann FFT, 16 bars + peak hold + 64-pt oscilloscope).
+- `assets/` — Brand artwork (`ytfast-wordmark-transparent.png`, `ytfast-system-tray-transparent.png`) and multi-resolution `ytfast.ico` (`16..256 px`).
+- `crates/ytfast-app/build.rs` — Std-only Win32 `.res` resource builder embedding `assets/ytfast.ico` into `ytfast.exe` on `windows-msvc`.
 - `crates/ytfast-app/src/`
-  - `main.rs` — Entry point (`eframe::run_native`, tracing setup, `windows_subsystem = "windows"` in release).
+  - `main.rs` — Entry point (`eframe::run_native`, window icon setup, tracing setup, `windows_subsystem = "windows"` in release).
+  - `assets.rs` — Embedded PNG decoding & premultiplied-alpha downsampler for the top-bar wordmark, window/taskbar icon, and tray icon.
   - `app.rs` — `YtFastApp` state machine, action dispatcher, main window shell (top bar, player bar, queue, track list), visibility/repaint gating.
   - `backend.rs` — `Backend` tokio router bridging UI, SQLite (`stream_cache` seeding & async sync), `YouTubeService`, and `AudioEngine` with rapid-skip task cancellation (`AtomicU64` + `JoinHandle::abort`) and 2-track `PrefetchBatch` semaphore.
   - `platform/{mod,tray,hotkeys,media_keys}.rs` — Win32 tray minimize/restore (`SW_MINIMIZE` + COM `ITaskbarList`), `wake_ui`, tray menu, global hotkeys (`Ctrl+Alt+...`), SMTC media controls.

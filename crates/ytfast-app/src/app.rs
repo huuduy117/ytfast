@@ -57,11 +57,13 @@ pub struct YtFastApp {
     window_hidden: bool,
     was_visible: bool,
     force_quit: bool,
+    wordmark_texture: Option<egui::TextureHandle>,
 }
 
 impl YtFastApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         ui::apply_theme(&cc.egui_ctx);
+        let wordmark_texture = crate::assets::load_wordmark_texture(&cc.egui_ctx);
         let platform = PlatformHost::init(cc);
         let backend = Backend::start(cc.egui_ctx.clone(), platform.main_hwnd())
             .expect("failed to start ytfast backend");
@@ -117,6 +119,7 @@ impl YtFastApp {
             window_hidden: false,
             was_visible: true,
             force_quit: false,
+            wordmark_texture,
         }
     }
 
@@ -778,13 +781,28 @@ impl YtFastApp {
                         actions.push(UiAction::ToggleSidebar);
                     }
 
-                    // Calm flat wordmark + accent dot
-                    theme::status_dot(ui, theme::ACCENT, 7.0);
-                    ui.label(
-                        RichText::new("ytfast")
-                            .size(16.0)
-                            .color(theme::TEXT_PRIMARY),
-                    );
+                    if let Some(tex) = &self.wordmark_texture {
+                        let tex_size = tex.size_vec2();
+                        let display_w = if tex_size.y > 0.0 {
+                            theme::TOPBAR_WORDMARK_HEIGHT * (tex_size.x / tex_size.y)
+                        } else {
+                            theme::TOPBAR_WORDMARK_HEIGHT
+                        };
+                        let display_size = Vec2::new(display_w, theme::TOPBAR_WORDMARK_HEIGHT);
+                        ui.add(
+                            egui::Image::from_texture((tex.id(), display_size))
+                                .fit_to_exact_size(display_size)
+                                .sense(Sense::empty()),
+                        );
+                    } else {
+                        // Calm flat wordmark + accent dot fallback
+                        theme::status_dot(ui, theme::ACCENT, 7.0);
+                        ui.label(
+                            RichText::new("ytfast")
+                                .size(16.0)
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                    }
                     ui.add_space(theme::SPACE_SM);
 
                     let right_controls_w = if tier == theme::LayoutTier::Compact {

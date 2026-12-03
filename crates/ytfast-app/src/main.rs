@@ -1,9 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod assets;
 mod backend;
 mod platform;
 mod ui;
+
+use std::sync::Arc;
 
 use anyhow::Result;
 use tracing_subscriber::EnvFilter;
@@ -15,11 +18,16 @@ fn main() -> Result<()> {
         )
         .init();
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("ytfast")
+        .with_inner_size(ui::theme::MAIN_DEFAULT_SIZE)
+        .with_min_inner_size(ui::theme::MAIN_MIN_SIZE);
+    if let Some(icon) = assets::load_window_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("ytfast")
-            .with_inner_size(ui::theme::MAIN_DEFAULT_SIZE)
-            .with_min_inner_size(ui::theme::MAIN_MIN_SIZE),
+        viewport,
         ..Default::default()
     };
 

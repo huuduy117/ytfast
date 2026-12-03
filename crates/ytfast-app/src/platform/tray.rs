@@ -95,6 +95,37 @@ impl TrayHandle {
     }
 }
 
+fn native_tray_icon_size() -> u32 {
+    #[cfg(target_os = "windows")]
+    {
+        const SM_CXSMICON: i32 = 49;
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetSystemMetrics(n_index: i32) -> i32;
+        }
+        let metrics = unsafe { GetSystemMetrics(SM_CXSMICON) };
+        if metrics > 0 {
+            return metrics.clamp(16, 64) as u32;
+        }
+    }
+    32
+}
+
+fn build_tray_icon() -> Option<Icon> {
+    #[cfg(target_os = "windows")]
+    if let Ok(icon) = Icon::from_resource(1, None) {
+        return Some(icon);
+    }
+
+    build_tray_icon_from_png()
+}
+
+fn build_tray_icon_from_png() -> Option<Icon> {
+    let size = native_tray_icon_size();
+    let (rgba, w, h) = crate::assets::load_tray_icon_rgba(size)?;
+    Icon::from_rgba(rgba, w, h).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,42 +179,10 @@ mod tests {
         };
         assert!(map_tray_click(&right_click).is_none());
     }
-}
 
-/// Generates a clean 32x32 RGBA badge (dark rounded tile + red play triangle) without external files.
-fn build_tray_icon() -> Option<Icon> {
-    const SIZE: usize = 32;
-    let mut rgba = vec![0u8; SIZE * SIZE * 4];
-
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let idx = (y * SIZE + x) * 4;
-            let fx = x as f32 + 0.5;
-            let fy = y as f32 + 0.5;
-
-            // Rounded square background
-            let dx = (fx - 16.0).abs() - 10.0;
-            let dy = (fy - 16.0).abs() - 10.0;
-            let dist = dx.max(0.0).hypot(dy.max(0.0));
-            if dist <= 5.0 {
-                // Dark charcoal background
-                rgba[idx] = 22;
-                rgba[idx + 1] = 24;
-                rgba[idx + 2] = 30;
-                rgba[idx + 3] = 255;
-
-                // Play triangle centered inside
-                let tx = (fx - 11.0) / 12.0;
-                let ty = (fy - 16.0).abs() / 8.0;
-                if (0.0..=1.0).contains(&tx) && ty <= (1.0 - tx) {
-                    rgba[idx] = 235;
-                    rgba[idx + 1] = 77;
-                    rgba[idx + 2] = 75;
-                    rgba[idx + 3] = 255;
-                }
-            }
-        }
+    #[test]
+    fn builds_tray_icon_from_embedded_assets() {
+        assert!(build_tray_icon_from_png().is_some());
+        assert!(build_tray_icon().is_some());
     }
-
-    Icon::from_rgba(rgba, SIZE as u32, SIZE as u32).ok()
 }

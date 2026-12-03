@@ -192,6 +192,10 @@ Thay vì tiếp tục vá víu xung quanh `SW_HIDE`, loại bỏ hoàn toàn `Vi
    - Tập trung hằng số chiều cao mini-player trong `ui/theme.rs` (`MINI_BASE_HEIGHT = 192.0`, `MINI_EQ_HEIGHT = 128.0`, `MINI_PL_HEIGHT = 148.0`, `MINI_SHADE_HEIGHT = 44.0`) và chỉnh `fader_column` compact (`fader_h + 16.0`), triệt tiêu cắt mép dưới ở mọi tổ hợp ngăn `EQ`/`PL` và đồng bộ `MinInnerSize` + `InnerSize` qua `mini_player::window_size`.
    - `sync_window_chrome` thoát `Fullscreen(false)` / `Maximized(false)` khi vào Mini Player, áp dụng lại kích thước mục tiêu tối đa 3 frame qua `pending_mini_resize` nếu `winit` hoãn resize trong frame đầu (không polling khi rảnh), và khôi phục trạng thái maximized/fullscreen trước đó khi quay lại cửa sổ chính.
    - Mở rộng vùng bấm nút thanh tiêu đề mini-player lên `26×24 px` (`MINI_TITLE_BTN_SIZE`, khoảng cách `4 px`) qua `theme::icon_button_sized` và giới hạn `ViewportCommand::StartDrag` vào vùng trống ngoài cụm nút/visualizer để tránh kéo nhầm cửa sổ khi bấm.
+6. **Logo & Hệ Thống Icon Đa Độ Phân Giải, Nhúng Tài Nguyên Win32 (`assets/`, `build.rs`, `src/assets.rs`, `main.rs`, `platform/tray.rs`, `app.rs`)**:
+   - Nhúng `assets/ytfast-wordmark-transparent.png` và hiển thị ở top bar cửa sổ chính qua `egui::Image::from_texture` ở chiều cao `26 px` logic (`52 px` texture 2× HiDPI) với `Sense::empty()` cùng bộ downsample premultiplied-alpha (không viền tối).
+   - Gắn `assets/ytfast-system-tray-transparent.png` (`256×256` RGBA đã pad trắng phần trong suốt) vào `ViewportBuilder::with_icon` cho thanh tiêu đề và taskbar (khi mở & thu nhỏ), đồng thời cập nhật `tray::build_tray_icon` ưu tiên `Icon::from_resource(1, None)` và fallback PNG đúng kích thước `SM_CXSMICON`.
+   - Thêm `crates/ytfast-app/build.rs` viết bằng `std` thuần (không thêm dependency) để chuyển `assets/ytfast.ico` đa độ phân giải (`16, 20, 24, 32, 48, 64, 256 px`) thành Win32 `.res` và nhúng thẳng vào `ytfast.exe` trên `windows-msvc`.
 
 ---
 
@@ -208,4 +212,4 @@ Thay vì tiếp tục vá víu xung quanh `SW_HIDE`, loại bỏ hoàn toàn `Vi
 | Phát bài mới chưa cache (cold start) | **~4,539 ms** (`yt-dlp.exe` + 14-req probe) | **154–180 ms** (`95–98 ms` `VISIONOS` `/player` + `55–84 ms` 1-chunk HTTP/decode; **nhanh hơn ~25–29×**) |
 | Bấm Next sang bài đã prefetch | **~3,644 ms** (trượt cache trước `<= 25s` cuối) | **45–70 ms** (`0 ms` cache hit + `45–69 ms` 1-chunk HTTP + `0 ms` probe; **nhanh hơn ~52–81×**) |
 | Probe container bài đã cache | **134–420 ms** (`6–14` request HTTP Range) | **0 ms** (`1` request HTTP Range) |
-| Kiểm thử tự động | 16 unit tests | **25 unit tests + 3 live Win32 E2E tests (gồm CPU spin guard)** |
+| Kiểm thử tự động | 16 unit tests | **30 unit tests + 3 live Win32 E2E tests (gồm CPU spin guard)** |

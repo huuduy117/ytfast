@@ -114,6 +114,8 @@ pub const QUEUE_MIN_WIDTH: f32 = 244.0;
 pub const QUEUE_MAX_WIDTH: f32 = 360.0;
 
 pub const TOPBAR_ICON_SIZE: f32 = 30.0;
+pub const TOPBAR_WORDMARK_HEIGHT: f32 = 26.0;
+pub const TOPBAR_WORDMARK_TEXTURE_HEIGHT: u32 = 52;
 pub const TOPBAR_SEARCH_BTN_WIDTH: f32 = 72.0;
 pub const SEARCH_INPUT_MIN_WIDTH: f32 = 140.0;
 
