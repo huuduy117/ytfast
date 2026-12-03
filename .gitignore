@@ -1,8 +1,13 @@
 /target
 /dist
+/ytfast-data
 /.vs
 /.agent
 **/*.rs.bk
 *.pdb
+*.log
+*.db
+*.db-wal
+*.db-shm
 .DS_Store
 Thumbs.db

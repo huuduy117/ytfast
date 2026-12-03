@@ -1,35 +1,124 @@
 # ytfast
 
-Lightweight native YouTube music streamer built in Rust with `egui`, designed for low RAM/CPU/GPU overhead while gaming.
+An ultra-lightweight, native Rust YouTube audio player for Windows — built for gaming and low-overhead background listening with zero browser bloat.
 
-## Highlights
+[![Release v1.0](https://img.shields.io/badge/release-v1.0-E5484D?style=flat-square)](https://github.com/huuduy117/ytfast/releases)
+[![Platform: Windows](https://img.shields.io/badge/platform-Windows%20x64-0078D6?style=flat-square)](https://github.com/huuduy117/ytfast/releases)
+[![Built with Rust](https://img.shields.io/badge/built%20with-Rust%202024-DEA584?style=flat-square)](https://www.rust-lang.org/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-30A46C?style=flat-square)](LICENSE)
 
-- **Ultra-light native GUI (`egui` + `glow`)** — no browser engine or WebView.
-- **Close to System Tray (0% GPU)** — closing the window hides it to the system tray and stops rendering while music keeps playing.
-- **In-Game Controls (no Alt+Tab):**
-  - Hardware Media Keys & Windows SMTC overlay (`souvlaki`).
-  - Global Hotkeys: `Ctrl+Alt+Space` (Play/Pause), `Ctrl+Alt+Left/Right` (Prev/Next), `Ctrl+Alt+Up/Down` (independent app volume).
-- **Hybrid YouTube backend** — fast InnerTube `/search`, `/next` (autoplay), `/player` (direct M4A stream resolution), and `/browse` (playlists) with automatic `yt-dlp` fallback, in-flight singleflight deduplication, rapid-skip task cancellation, immediate 2-track background prefetch, and automatic `403` URL refresh recovery.
-- **Pure-Rust audio & DSP pipeline** — bounded 256 KiB HTTP Range streaming, `symphonia` M4A/AAC decoding, 10-band Winamp biquad EQ with stereo balance, mono downmix, custom saved presets, 8ms lookahead limiter, post-EQ peak-hold spectrum + oscilloscope tap, and `cpal` 100ms output buffering.
-- **Local Library & Atomic Settings** — SQLite (`library.db`) for Liked Songs, Local Playlists, saved YouTube playlists, Play History, and persistent unexpired `stream_cache` URLs; atomic `settings.json` persistence (supports portable `ytfast-data` folder).
-- **Built-in `yt-dlp` downloader & updater** — downloads official `yt-dlp` releases from GitHub with strict SHA-256 verification against `SHA2-256SUMS` and hot-swaps without restarting.
-- **Winamp-style Mini-Player (`Ctrl+M`)** — Shade mode (with live mini visualizer), Always-on-Top, click-to-cycle Spectrum / Oscilloscope / Off, and inline stackable `EQ` and `PL` (Queue) drawers.
+---
 
-## Prerequisites
+### Screenshots
 
-- Rust toolchain (`cargo` / `rustc`, Edition 2024)
-- `yt-dlp` in `PATH` (or click **Download yt-dlp** inside the app)
+| Full Mode | Winamp-Inspired Mini Player |
+| :---: | :---: |
+| ![ytfast Full Mode](./assets/screenshot-main.png) | ![ytfast Mini Player](./assets/screenshot-mini.png) |
+| *Responsive 3-pane library, search, queue, and 10-band equalizer* | *Phosphor LED spectrum/oscilloscope, Shade mode, inline EQ & queue drawers* |
 
-## Run & Package
+---
+
+## Why `ytfast`?
+
+### Measured Performance
+
+| Metric / State | Measured Result | How It Works |
+| :--- | :--- | :--- |
+| **Cold uncached track start** | **154–180 ms** | InnerTube `VISIONOS` `/player` fast path + 1-chunk `symphonia` container probe |
+| **Prefetched "Next" track switch** | **45–70 ms** | Immediate 2-track background prefetch + RAM/SQLite stream cache hit |
+| **Playing (window open, release)** | **0.0–0.5% CPU** | Event-driven `egui` repaints + zero-alloc audio decode thread |
+| **Hidden to System Tray / idle** | **~0% CPU / 0% GPU** | Native `SW_MINIMIZE` + `ITaskbarList::DeleteTab` (`0 ms` main-thread spin) |
+
+### Core Features
+
+- **Pure Native Rust Stack** — Built with `egui` + `glow`, `symphonia`, and `cpal` (no Electron, Chromium, or WebView).
+- **Winamp-Style Mini Player (`Ctrl+M`)** — Compact hardware-style deck with phosphor LED spectrum/oscilloscope visualizer, `44 px` Shade mode strip, Always-on-Top pin, and stackable inline `EQ` and `PL` (Queue) drawers.
+- **10-Band Equalizer & DSP** — Winamp center frequencies (`60 Hz–16 kHz`), built-in & custom saved presets, stereo balance, mono downmix, and an 8 ms lookahead limiter to prevent boost clipping.
+- **Zero-Spin Windows System Tray** — Closing the window hides it to the system tray at 0% GPU while audio, autoplay, and prefetching keep running smoothly.
+- **Local Library & Stream Cache** — Bundled SQLite (`library.db`) for Liked Songs, Play History, Local Playlists, and unexpired stream URLs; atomic `settings.json` persistence with portable `ytfast-data/` directory support.
+- **Automatic Verified `yt-dlp` Fallback & Updater** — Resolves search, autoplay, playlists, and streams directly via InnerTube with automatic `yt-dlp` fallback and a built-in SHA-256 verified downloader/updater from official GitHub Releases.
+
+---
+
+## Quick Start
+
+1. Download `ytfast-v*-windows-x86_64-portable.zip` from [GitHub Releases](https://github.com/huuduy117/ytfast/releases).
+2. Extract the archive anywhere and run `ytfast.exe` — no installer required. All settings, playlists, and cached binaries stay inside the portable `ytfast-data/` folder.
+3. **Play music:**
+   - Type any query into the top search bar (or click **Search** in the sidebar to focus it immediately) and press `Enter`.
+   - Or paste any YouTube / YouTube Music / `youtu.be` video, Shorts, Live, or public/unlisted playlist URL.
+
+> **Note:** Direct InnerTube playback works out of the box. If a stream falls back to `yt-dlp` and none is found in `PATH`, use the one-click **Install** / **Download yt-dlp** prompt in-app to fetch the official SHA-256 verified release binary.
+
+---
+
+## Controls & Shortcuts
+
+| Scope | Shortcut / Action | Behavior |
+| :--- | :--- | :--- |
+| **Global (in-game)** | `Ctrl+Alt+Space` | Play / Pause |
+| **Global (in-game)** | `Ctrl+Alt+←` / `Ctrl+Alt+→` | Previous / Next track |
+| **Global (in-game)** | `Ctrl+Alt+↑` / `Ctrl+Alt+↓` | Adjust `ytfast` volume (`±5%`) independently of system volume |
+| **Global (hardware)** | Media Keys / Windows SMTC | Play, Pause, Stop, Next, Previous + Windows media overlay metadata |
+| **In-App** | `Space` | Play / Pause (when not typing in a text field) |
+| **In-App** | `Ctrl+M` | Toggle Winamp Mini Player |
+| **In-App** | `Ctrl+←` / `Ctrl+→` | Previous / Next track |
+| **Mini Player** | Click LED Visualizer | Cycle `Spectrum` → `Oscilloscope` → `Off` |
+| **Mini Player** | Drag title bar | Reposition floating mini deck |
+| **System Tray** | Close (`X`) / Tray Left-Click | Hide to tray (`Close to tray` enabled) / Restore window |
+| **System Tray** | Tray Right-Click | Quick menu: Show, Play/Pause, Next, Previous, Mini-Player, Quit |
+
+---
+
+## Build from Source & Packaging
+
+### Prerequisites
+
+- **Rust toolchain** (Edition 2024 — `rustup` stable)
+- **Visual Studio Build Tools / MSVC** (`link.exe` on Windows x64)
+- `yt-dlp` in `PATH` *(optional — can be downloaded from inside the app)*
+
+### Commands (PowerShell)
 
 ```powershell
-# Run optimized release build
+# Development run
+cargo run
+
+# Optimized release run (LTO, stripped, panic=abort)
 cargo run --release
 
-# Package portable Windows ZIP + SHA256SUMS.txt into dist/
+# Unit tests
+cargo test --workspace --lib --bins
+
+# Live Windows tray lifecycle + 0-spin CPU E2E tests
+cargo test -p ytfast-app --test windows_tray_e2e -- --nocapture
+
+# Build release binary and package portable ZIP + SHA256SUMS.txt into dist/
 .\scripts\package-windows.ps1
 ```
 
-## License
+---
 
-MIT
+## Architecture & Deep Dive
+
+The workspace is split into four focused crates:
+
+| Crate | Responsibility |
+| :--- | :--- |
+| [`crates/ytfast-app`](crates/ytfast-app) | `egui`/`eframe` desktop UI, Winamp mini-player, Tokio backend router, Win32 tray/SMTC/global hotkeys, embedded assets & `.ico` resource builder |
+| [`crates/ytfast-audio`](crates/ytfast-audio) | Bounded 256 KiB HTTP Range streaming, `symphonia` 1-chunk probe decoder, 10-band biquad EQ, 8 ms lookahead limiter, lock-free spectrum/wave tap, `cpal` output |
+| [`crates/ytfast-core`](crates/ytfast-core) | Core models (`Track`, `EqSettings`, `PlayQueue`), YouTube link parser, SQLite `LibraryDb`, atomic `settings.json` & portable directory resolution |
+| [`crates/ytfast-youtube`](crates/ytfast-youtube) | InnerTube `/search`, `/next`, `/player`, `/browse` fast paths, singleflight stream resolver, expiry cache, `yt-dlp` fallback & SHA-256 verified updater |
+
+For implementation details, profiling methodology, and optimization benchmarks, see:
+- [Development & Optimization History (English)](docs/DEVELOPMENT_AND_OPTIMIZATION.en.md)
+- [Lịch sử phát triển & Tối ưu hóa (Tiếng Việt)](docs/DEVELOPMENT_AND_OPTIMIZATION.vi.md)
+
+---
+
+## Notes & License
+
+- **Platform Support:** `ytfast` is designed **Windows-first** (Win32 System Tray lifecycle, SMTC integration, global hotkeys, and embedded `.ico` resources target Windows x64). Linux/macOS builds are not officially packaged or tested.
+- **Disclaimer:** `ytfast` is an independent open-source audio client and is not affiliated with, endorsed by, or sponsored by YouTube or Google.
+
+Licensed under the [MIT License](LICENSE) — Copyright (c) 2026 `huuduy117`.

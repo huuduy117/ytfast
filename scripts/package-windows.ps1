@@ -28,7 +28,7 @@ try {
     }
 
     $distDir = Join-Path $root "dist"
-    $bundleName = "ytfast-v$version-windows-x64-portable"
+    $bundleName = "ytfast-v$version-windows-x86_64-portable"
     $stageDir = Join-Path $distDir $bundleName
     $zipPath = Join-Path $distDir "$bundleName.zip"
 
