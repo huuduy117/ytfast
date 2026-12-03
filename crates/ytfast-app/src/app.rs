@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use egui::{
@@ -6,8 +7,9 @@ use egui::{
 };
 use ytfast_audio::{AudioCommand, AudioEvent};
 use ytfast_core::{
-    CustomEqPreset, LibrarySnapshot, PlayQueue, PlaybackPhase, PlaybackSnapshot, PlaylistSummary,
-    RepeatMode, Settings, Track, VisualizerMode, model::format_time, parse_youtube_link,
+    AutoplayFilterConfig, CustomEqPreset, LibrarySnapshot, MAX_CONSECUTIVE_SAME_CHANNEL,
+    PlayQueue, PlaybackPhase, PlaybackSnapshot, PlaylistSummary, RepeatMode, Settings, Track,
+    VisualizerMode, filter_radio_candidates, model::format_time, parse_youtube_link,
 };
 use ytfast_youtube::YtDlpStatus;
 
@@ -19,6 +21,7 @@ use crate::ui::theme::{self, Icon, IconBtnStyle};
 use crate::ui::{self, ActiveView, UiAction};
 
 const TOP_SEARCH_INPUT_ID: &str = "top_search_input";
+const AUTOPLAY_LOW_WATER_TRACKS: usize = 3;
 
 struct StatusNotice {
     message: String,
@@ -47,7 +50,12 @@ pub struct YtFastApp {
     ytdlp_up_to_date: bool,
     generation: u64,
     expired_retry_video_id: Option<String>,
-    autoplay_seeded_for: Option<String>,
+    session_played_ids: HashSet<String>,
+    radio_session_id: u64,
+    radio_continuation: Option<String>,
+    autoplay_fetch_in_flight: bool,
+    autoplay_consecutive_empty: u8,
+    autoplay_advance_on_load: bool,
     show_eq: bool,
     show_sidebar: bool,
     show_queue: bool,
@@ -110,7 +118,12 @@ impl YtFastApp {
             ytdlp_up_to_date: false,
             generation: 0,
             expired_retry_video_id: None,
-            autoplay_seeded_for: None,
+            session_played_ids: HashSet::new(),
+            radio_session_id: 0,
+            radio_continuation: None,
+            autoplay_fetch_in_flight: false,
+            autoplay_consecutive_empty: 0,
+            autoplay_advance_on_load: false,
             show_eq: false,
             show_sidebar: true,
             show_queue: true,
@@ -226,6 +239,7 @@ impl YtFastApp {
                     self.search_title = format!("Playlist: {title}");
                     self.imported_playlist = Some((title, source_url));
                     self.active_view = ActiveView::Search;
+                    self.reset_radio_session();
                     if let Some(first) = self.queue.replace_with_list(tracks.clone(), 0) {
                         self.start_playback(first, None, false);
                     }
@@ -234,20 +248,81 @@ impl YtFastApp {
                 }
                 BackendEvent::TrackMetadata { generation, track } => {
                     if generation == self.generation {
+                        self.session_played_ids.insert(track.id.clone());
                         if self.queue.current().map(|t| t.id.as_str()) != Some(track.id.as_str()) {
                             self.queue.play_now(track.clone());
                         }
-                        self.backend.send(BackendCommand::RecordPlay(track.clone()));
-                        self.maybe_fetch_autoplay(&track.id);
+                        self.backend.send(BackendCommand::RecordPlay(track));
+                        self.maybe_fetch_autoplay(false);
                         self.prefetch_upcoming();
                     }
                 }
-                BackendEvent::RelatedLoaded { seed_id, tracks } => {
-                    if self.queue.autoplay
-                        && self.queue.current().map(|t| t.id.as_str()) == Some(seed_id.as_str())
-                    {
-                        self.queue.append_autoplay_tracks(tracks);
+                BackendEvent::RadioMixLoaded {
+                    session_id,
+                    seed_duration_secs,
+                    used_continuation,
+                    batch,
+                } => {
+                    if session_id != self.radio_session_id {
+                        continue;
+                    }
+                    self.autoplay_fetch_in_flight = false;
+                    if !self.queue.autoplay {
+                        continue;
+                    }
+
+                    let mut excluded_ids = self.session_played_ids.clone();
+                    excluded_ids.extend(self.queue.all_queued_ids());
+                    for hist in &self.library.history {
+                        excluded_ids.insert(hist.id.clone());
+                    }
+                    let config = AutoplayFilterConfig {
+                        excluded_ids,
+                        seed_duration_secs: seed_duration_secs
+                            .or_else(|| self.queue.seed_track().and_then(|t| t.duration_secs)),
+                        tail_channels: self.queue.tail_channels(MAX_CONSECUTIVE_SAME_CHANNEL),
+                    };
+                    let filtered = filter_radio_candidates(batch.tracks, &config);
+                    let added = self.queue.extend_upcoming(filtered);
+                    self.radio_continuation = batch.continuation;
+
+                    if added > 0 {
+                        self.autoplay_consecutive_empty = 0;
                         self.prefetch_upcoming();
+                        if self.autoplay_advance_on_load
+                            && self.snapshot.phase == PlaybackPhase::Stopped
+                        {
+                            self.autoplay_advance_on_load = false;
+                            if let Some(next) = self.queue.advance(false) {
+                                self.start_playback(next, None, false);
+                            }
+                        }
+                    } else {
+                        self.radio_continuation = None;
+                        self.autoplay_consecutive_empty =
+                            self.autoplay_consecutive_empty.saturating_add(1);
+                        if used_continuation && self.autoplay_consecutive_empty == 1 {
+                            self.maybe_fetch_autoplay(false);
+                        } else {
+                            self.autoplay_advance_on_load = false;
+                        }
+                    }
+                }
+                BackendEvent::RadioMixFailed {
+                    session_id,
+                    explicit,
+                    error,
+                } => {
+                    if session_id != self.radio_session_id {
+                        continue;
+                    }
+                    self.autoplay_fetch_in_flight = false;
+                    self.radio_continuation = None;
+                    self.autoplay_consecutive_empty =
+                        self.autoplay_consecutive_empty.saturating_add(1);
+                    self.autoplay_advance_on_load = false;
+                    if explicit {
+                        self.set_error_notice(format!("Could not load Radio Mix: {error}"));
                     }
                 }
                 BackendEvent::LibraryUpdated(snapshot) => {
@@ -288,6 +363,7 @@ impl YtFastApp {
                     AudioEvent::PrefetchHint { generation } => {
                         if generation == self.generation {
                             self.snapshot = self.backend.latest_audio_snapshot();
+                            self.maybe_fetch_autoplay(false);
                             self.prefetch_upcoming();
                         }
                     }
@@ -295,6 +371,10 @@ impl YtFastApp {
                         if generation == self.generation {
                             if let Some(next) = self.queue.advance(false) {
                                 self.start_playback(next, None, false);
+                            } else if self.queue.autoplay {
+                                self.snapshot.phase = PlaybackPhase::Stopped;
+                                self.autoplay_advance_on_load = true;
+                                self.maybe_fetch_autoplay(false);
                             }
                         }
                     }
@@ -339,6 +419,16 @@ impl YtFastApp {
     }
 
     fn start_playback(&mut self, track: Track, start_secs: Option<f64>, force_refresh: bool) {
+        self.start_playback_inner(track, start_secs, force_refresh, false);
+    }
+
+    fn start_playback_inner(
+        &mut self,
+        track: Track,
+        start_secs: Option<f64>,
+        force_refresh: bool,
+        explicit_radio: bool,
+    ) {
         self.generation += 1;
         self.snapshot.phase = PlaybackPhase::Loading;
         self.snapshot.position_secs = start_secs.unwrap_or(0.0);
@@ -347,28 +437,49 @@ impl YtFastApp {
         if !force_refresh {
             self.expired_retry_video_id = None;
         }
+        self.autoplay_advance_on_load = false;
+        self.autoplay_consecutive_empty = 0;
+        self.session_played_ids.insert(track.id.clone());
 
-        let track_id = track.id.clone();
         self.backend.send(BackendCommand::PlayTrack {
             generation: self.generation,
             track,
             start_secs,
             force_refresh,
         });
-        self.maybe_fetch_autoplay(&track_id);
+        self.maybe_fetch_autoplay(explicit_radio);
         self.platform.sync_media(self.queue.current(), &self.snapshot);
     }
 
-    fn maybe_fetch_autoplay(&mut self, current_id: &str) {
-        if !self.queue.autoplay || !self.queue.upcoming().is_empty() {
+    fn reset_radio_session(&mut self) {
+        self.radio_session_id = self.radio_session_id.wrapping_add(1);
+        self.radio_continuation = None;
+        self.autoplay_fetch_in_flight = false;
+        self.autoplay_consecutive_empty = 0;
+        self.autoplay_advance_on_load = false;
+    }
+
+    fn maybe_fetch_autoplay(&mut self, explicit: bool) {
+        if !self.queue.autoplay || self.autoplay_fetch_in_flight {
             return;
         }
-        if self.autoplay_seeded_for.as_deref() == Some(current_id) {
+        if !explicit && self.queue.upcoming().len() > AUTOPLAY_LOW_WATER_TRACKS {
             return;
         }
-        self.autoplay_seeded_for = Some(current_id.to_owned());
-        self.backend
-            .send(BackendCommand::FetchRelated(current_id.to_owned()));
+        if !explicit && self.autoplay_consecutive_empty >= 2 {
+            return;
+        }
+        let Some(seed) = self.queue.seed_track().cloned() else {
+            return;
+        };
+        self.autoplay_fetch_in_flight = true;
+        self.backend.send(BackendCommand::FetchRadioMix {
+            session_id: self.radio_session_id,
+            seed_id: seed.id,
+            seed_duration_secs: seed.duration_secs,
+            continuation: self.radio_continuation.clone(),
+            explicit,
+        });
     }
 
     fn prefetch_upcoming(&mut self) {
@@ -413,6 +524,9 @@ impl YtFastApp {
                     if let Some(link) = parse_youtube_link(&q) {
                         self.loading_search = true;
                         self.generation += 1;
+                        if matches!(link, ytfast_core::YouTubeLink::Video { .. }) {
+                            self.reset_radio_session();
+                        }
                         self.backend.send(BackendCommand::OpenLink {
                             generation: self.generation,
                             link,
@@ -423,9 +537,21 @@ impl YtFastApp {
                     }
                 }
                 UiAction::PlayFromList { tracks, index } => {
+                    self.reset_radio_session();
                     if let Some(first) = self.queue.replace_with_list(tracks, index) {
                         self.start_playback(first, None, false);
                     }
+                }
+                UiAction::StartRadio(track) => {
+                    let seed = self.queue.start_radio(track);
+                    if !self.settings.autoplay {
+                        self.settings.autoplay = true;
+                        self.persist_settings();
+                    }
+                    self.reset_radio_session();
+                    let title = seed.title.clone();
+                    self.start_playback_inner(seed, None, false, true);
+                    self.set_info_notice(format!("Starting Radio Mix from \"{title}\""));
                 }
                 UiAction::PlayNext(track) => {
                     self.queue.play_next(track);
@@ -447,11 +573,13 @@ impl YtFastApp {
                 UiAction::RemoveFromQueue(idx) => {
                     self.queue.remove_upcoming(idx);
                     if self.queue.current().is_some() {
+                        self.maybe_fetch_autoplay(false);
                         self.prefetch_upcoming();
                     }
                 }
                 UiAction::ClearQueue => {
                     self.queue.clear_upcoming();
+                    self.reset_radio_session();
                     if self.queue.current().is_some() {
                         self.prefetch_upcoming();
                     }
@@ -522,6 +650,10 @@ impl YtFastApp {
                 UiAction::NextTrack => {
                     if let Some(next) = self.queue.advance(true) {
                         self.start_playback(next, None, false);
+                    } else if self.queue.autoplay {
+                        self.snapshot.phase = PlaybackPhase::Stopped;
+                        self.autoplay_advance_on_load = true;
+                        self.maybe_fetch_autoplay(true);
                     }
                 }
                 UiAction::PreviousTrack => {
@@ -563,10 +695,12 @@ impl YtFastApp {
                     self.queue.autoplay = !self.queue.autoplay;
                     self.settings.autoplay = self.queue.autoplay;
                     self.persist_settings();
+                    self.autoplay_consecutive_empty = 0;
                     if self.queue.autoplay {
-                        if let Some(id) = self.queue.current().map(|t| t.id.clone()) {
-                            self.maybe_fetch_autoplay(&id);
-                        }
+                        self.maybe_fetch_autoplay(false);
+                    } else {
+                        self.radio_continuation = None;
+                        self.autoplay_advance_on_load = false;
                     }
                 }
                 UiAction::ToggleCloseToTray => {
@@ -1113,12 +1247,34 @@ impl YtFastApp {
 
                         // Top row: Centered transport buttons
                         let transport_w =
-                            theme::PLAYER_ICON_SIZE * 3.0 + 36.0 + theme::SPACE_SM * 3.0;
+                            theme::PLAYER_ICON_SIZE * 4.0 + 36.0 + theme::SPACE_SM * 4.0;
                         ui.allocate_ui_with_layout(
                             Vec2::new(transport_w, 36.0),
                             egui::Layout::left_to_right(Align::Center),
                             |ui| {
                                 ui.spacing_mut().item_spacing.x = theme::SPACE_SM;
+
+                                let radio_style = if self.queue.autoplay {
+                                    IconBtnStyle::GhostAccent
+                                } else {
+                                    IconBtnStyle::Ghost
+                                };
+                                let radio_tip = if self.queue.autoplay {
+                                    "Autoplay Radio: On"
+                                } else {
+                                    "Autoplay Radio: Off"
+                                };
+                                if theme::icon_button(
+                                    ui,
+                                    Icon::Radio,
+                                    theme::PLAYER_ICON_SIZE,
+                                    radio_style,
+                                    radio_tip,
+                                )
+                                .clicked()
+                                {
+                                    actions.push(UiAction::ToggleAutoplay);
+                                }
 
                                 if theme::icon_button(
                                     ui,
@@ -1363,7 +1519,9 @@ impl YtFastApp {
                                 actions.push(UiAction::ClearQueue);
                             }
                             if theme::chip_button(ui, "Autoplay", self.queue.autoplay)
-                                .on_hover_text("Automatically queue related tracks")
+                                .on_hover_text(
+                                    "Autoplay Radio Mix when queue drops to 3 or fewer tracks",
+                                )
                                 .clicked()
                             {
                                 actions.push(UiAction::ToggleAutoplay);
@@ -1380,11 +1538,23 @@ impl YtFastApp {
                             ui.spacing_mut().item_spacing.y = theme::SPACE_XS;
                             if self.queue.upcoming().is_empty() {
                                 ui.add_space(theme::SPACE_SM);
-                                ui.label(
-                                    RichText::new("Queue is empty")
-                                        .size(theme::TYPE_SMALL)
-                                        .color(theme::TEXT_MUTED),
-                                );
+                                if self.autoplay_fetch_in_flight {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = theme::SPACE_SM;
+                                        ui.spinner();
+                                        ui.label(
+                                            RichText::new("Loading Radio Mix...")
+                                                .size(theme::TYPE_SMALL)
+                                                .color(theme::TEXT_MUTED),
+                                        );
+                                    });
+                                } else {
+                                    ui.label(
+                                        RichText::new("Queue is empty")
+                                            .size(theme::TYPE_SMALL)
+                                            .color(theme::TEXT_MUTED),
+                                    );
+                                }
                                 return;
                             }
                             for (idx, track) in self.queue.upcoming().iter().enumerate() {
@@ -1959,6 +2129,7 @@ fn draw_track_row(
                     theme::TRACK_DURATION_WIDTH
                         + 56.0
                         + 64.0
+                        + 28.0
                         + if playlists.is_empty() { 0.0 } else { 48.0 }
                         + if local_pl_id.is_some() { 28.0 } else { 0.0 }
                         + 24.0
@@ -1988,6 +2159,20 @@ fn draw_track_row(
                                 index: idx,
                             });
                         }
+                        title_resp.context_menu(|ui| {
+                            if ui.button("Start Radio").clicked() {
+                                actions.push(UiAction::StartRadio(track.clone()));
+                                ui.close_menu();
+                            }
+                            if ui.button("Play next").clicked() {
+                                actions.push(UiAction::PlayNext(track.clone()));
+                                ui.close_menu();
+                            }
+                            if ui.button("Add to queue").clicked() {
+                                actions.push(UiAction::Enqueue(track.clone()));
+                                ui.close_menu();
+                            }
+                        });
                         ui.add(
                             egui::Label::new(
                                 RichText::new(&track.channel)
@@ -2031,6 +2216,10 @@ fn draw_track_row(
                             PopupCloseBehavior::CloseOnClickOutside,
                             |ui| {
                                 ui.set_min_width(150.0);
+                                if ui.button("Start Radio").clicked() {
+                                    actions.push(UiAction::StartRadio(track.clone()));
+                                    ui.memory_mut(|m| m.close_popup());
+                                }
                                 if ui.button("Play next").clicked() {
                                     actions.push(UiAction::PlayNext(track.clone()));
                                     ui.memory_mut(|m| m.close_popup());
@@ -2112,6 +2301,18 @@ fn draw_track_row(
                             .clicked()
                         {
                             actions.push(UiAction::PlayNext(track.clone()));
+                        }
+
+                        if theme::icon_button(
+                            ui,
+                            Icon::Radio,
+                            24.0,
+                            IconBtnStyle::Ghost,
+                            "Start Radio Mix",
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::StartRadio(track.clone()));
                         }
                     }
                 });

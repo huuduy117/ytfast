@@ -15,7 +15,7 @@ use tracing::{debug, warn};
 use ytfast_core::Track;
 
 pub use cache::{EXPIRY_MARGIN_SECS, ResolvedStream, StreamCache, now_unix_secs};
-pub use innertube::InnerTubeClient;
+pub use innertube::{InnerTubeClient, RadioMixBatch};
 pub use ytdlp::{YtDlp, YtDlpStatus};
 
 type InFlightMap = Mutex<HashMap<String, broadcast::Sender<Result<ResolvedStream, String>>>>;
@@ -123,6 +123,16 @@ impl YouTubeService {
     /// Fetches related tracks for autoplay via InnerTube `/next`.
     pub async fn related(&self, video_id: &str, limit: usize) -> Result<Vec<Track>> {
         self.innertube.related(video_id, limit).await
+    }
+
+    /// Fetches a Radio Mix batch (with optional continuation token) via InnerTube `/next`.
+    pub async fn radio_mix(
+        &self,
+        video_id: &str,
+        continuation: Option<&str>,
+        limit: usize,
+    ) -> Result<RadioMixBatch> {
+        self.innertube.radio_mix(video_id, continuation, limit).await
     }
 
     /// Fetches metadata for a single video URL/ID.

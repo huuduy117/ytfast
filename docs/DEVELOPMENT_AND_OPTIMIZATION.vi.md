@@ -199,7 +199,20 @@ Thay vì tiếp tục vá víu xung quanh `SW_HIDE`, loại bỏ hoàn toàn `Vi
 
 ---
 
-## 8. Tổng Kết Kết Quả Đo Đạc
+## 8. Nâng Cấp Autoplay & Radio Mix
+
+1. **InnerTube `/next` Radio Mix & Session `visitorData` (`ytfast-youtube/src/innertube.rs`, `lib.rs`)**:
+   - Bổ sung `InnerTubeClient::radio_mix` (`YouTubeService::radio_mix`) ưu tiên `RDAMVM{video_id}` (fallback sang `RD{video_id}`) để lấy ~25 bài nhạc liên quan kèm token `continuation`, đồng thời fallback mượt sang Watch Next (`compactVideoRenderer`) với video không phải nhạc/podcast.
+   - Giữ cố định một `visitorData` cho suốt phiên làm việc và đính kèm vào các request WEB `/next`, `/search`, `/browse` để YouTube thích nghi gợi ý theo phiên nghe mà không cần đăng nhập.
+2. **Bộ Lọc Thông Minh & Đa Dạng Nghệ Sĩ Phía Client (`ytfast-core/src/autoplay.rs`, `queue.rs`)**:
+   - Xây dựng `filter_radio_candidates` lọc trùng chặt chẽ (ID đã phát trong phiên, hàng đợi hiện tại, và `play_history` SQLite), lọc thời lượng (`60 giây–15 phút`, nới trần khi bài gốc `> 15 phút`), và giới hạn tối đa `2` bài liên tiếp cùng kênh/nghệ sĩ (chuẩn hóa hậu tố ` - Topic`, hoãn bài dư về sau thay vì bỏ khi ít ứng viên).
+3. **Tự Nối Hàng Đợi Vô Hạn, Prefetch & UI (`ytfast-app/src/backend.rs`, `app.rs`, `ui/theme.rs`, `ui/mod.rs`)**:
+   - Thay `FetchRelated` một lần bằng `FetchRadioMix`: tự động tải tiếp trong nền khi Autoplay bật và hàng đợi còn `<= 3` bài (có cờ `autoplay_fetch_in_flight` và `radio_session_id` chống trùng/lệch phiên), đưa thẳng bài mới vào pipeline prefetch `VISIONOS /player`.
+   - Thêm vector icon `Icon::Radio` trong `ui/theme.rs`, nút bật/tắt Autoplay Radio cân xứng trên thanh player đáy, và hành động `"Start Radio"` trên mọi hàng bài hát (Tìm kiếm, Liked, Lịch sử, Playlist).
+
+---
+
+## 9. Tổng Kết Kết Quả Đo Đạc
 
 | Trạng thái / Hạng mục | Trước tối ưu | Sau tối ưu |
 | --- | --- | --- |
@@ -212,4 +225,4 @@ Thay vì tiếp tục vá víu xung quanh `SW_HIDE`, loại bỏ hoàn toàn `Vi
 | Phát bài mới chưa cache (cold start) | **~4,539 ms** (`yt-dlp.exe` + 14-req probe) | **154–180 ms** (`95–98 ms` `VISIONOS` `/player` + `55–84 ms` 1-chunk HTTP/decode; **nhanh hơn ~25–29×**) |
 | Bấm Next sang bài đã prefetch | **~3,644 ms** (trượt cache trước `<= 25s` cuối) | **45–70 ms** (`0 ms` cache hit + `45–69 ms` 1-chunk HTTP + `0 ms` probe; **nhanh hơn ~52–81×**) |
 | Probe container bài đã cache | **134–420 ms** (`6–14` request HTTP Range) | **0 ms** (`1` request HTTP Range) |
-| Kiểm thử tự động | 16 unit tests | **32 unit tests + 3 live Win32 E2E tests (gồm CPU spin guard)** |
+| Kiểm thử tự động | 16 unit tests | **43 unit tests + 3 live Win32 E2E tests (gồm CPU spin guard)** |

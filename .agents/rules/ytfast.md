@@ -22,12 +22,13 @@ Native Rust desktop YouTube audio player & Winamp-style mini-deck built for mini
 - `crates/ytfast-core/src/`
   - `model.rs` — `Track`, `PlaybackPhase`, `PlaybackSnapshot`, `EqSettings`/`EqPreset`, `RepeatMode`, `VisualizerMode`, `format_time`.
   - `link.rs` — YouTube / YouTube Music watch, short, and playlist URL parser.
-  - `queue.rs` — `PlayQueue` (upcoming/history navigation, `peek_upcoming` multi-track prefetch peeking, repeat modes, autoplay deduplication).
+  - `autoplay.rs` — Pure client-side Radio Mix candidate filter (`AutoplayFilterConfig`, deduplication, 60s–15m duration guard with long-seed bypass, and ≤2 consecutive channel diversity reordering).
+  - `queue.rs` — `PlayQueue` (upcoming/history navigation, `peek_upcoming` multi-track prefetch peeking, `start_radio` / `seed_track` / `tail_channels` helpers, repeat modes, autoplay deduplication).
   - `db.rs` — SQLite `LibraryDb` (`library.db`: Liked Songs, Play History, Local Playlists, and persistent unexpired `stream_cache`).
   - `settings.rs` — `AppDirs` (`YTFAST_DATA_DIR`, portable `ytfast-data/`, OS data dir) & atomic `settings.json` persistence.
 - `crates/ytfast-youtube/src/`
-  - `lib.rs` — `YouTubeService` facade coordinating InnerTube `/player` & `/browse` fast paths, consecutive-`403` circuit breaker, `yt-dlp` fallback, singleflight deduplication (`InFlightGuard`), and URL expiry cache.
-  - `innertube.rs` — Fast YouTube InnerTube `/search`, `/next` (related), `/player` (`VISIONOS` direct M4A with session `visitorData` bootstrap via `/visitor_id` + `sw.js_data` fallback), and `/browse` (playlists).
+  - `lib.rs` — `YouTubeService` facade coordinating InnerTube `/player`, `/next` Radio Mix, & `/browse` fast paths, consecutive-`403` circuit breaker, `yt-dlp` fallback, singleflight deduplication (`InFlightGuard`), and URL expiry cache.
+  - `innertube.rs` — Fast YouTube InnerTube `/search`, `/next` (Radio Mix `RDAMVM`/`RD` + continuation + Watch Next fallback), `/player` (`VISIONOS` direct M4A with persistent session `visitorData` bootstrap via `/visitor_id` + `sw.js_data` fallback), and `/browse` (playlists).
   - `ytdlp.rs` — Lean fallback M4A/AAC stream & playlist resolver (`kill_on_drop(true)`) + official GitHub `yt-dlp` SHA-256 verified downloader/updater.
   - `cache.rs` — Stream URL expiry parser & bounded in-memory cache with safety margin.
 - `crates/ytfast-audio/src/`
@@ -41,8 +42,8 @@ Native Rust desktop YouTube audio player & Winamp-style mini-deck built for mini
 - `crates/ytfast-app/src/`
   - `main.rs` — Entry point (`eframe::run_native`, window icon setup, tracing setup, `windows_subsystem = "windows"` in release).
   - `assets.rs` — Embedded PNG decoding & premultiplied-alpha downsampler for the top-bar wordmark, window/taskbar icon, and tray icon.
-  - `app.rs` — `YtFastApp` state machine, action dispatcher, main window shell (top bar, player bar, queue, track list), visibility/repaint gating.
-  - `backend.rs` — `Backend` tokio router bridging UI, SQLite (`stream_cache` seeding & async sync), `YouTubeService`, and `AudioEngine` with rapid-skip task cancellation (`AtomicU64` + `JoinHandle::abort`) and 2-track `PrefetchBatch` semaphore.
+  - `app.rs` — `YtFastApp` state machine, action dispatcher, main window shell (top bar, player bar with Radio toggle, queue with low-water `<= 3` continuation, track list with Start Radio), visibility/repaint gating.
+  - `backend.rs` — `Backend` tokio router bridging UI, SQLite (`stream_cache` seeding & async sync), `YouTubeService` (`FetchRadioMix` + `RadioMixLoaded`/`RadioMixFailed`), and `AudioEngine` with rapid-skip task cancellation (`AtomicU64` + `JoinHandle::abort`) and 2-track `PrefetchBatch` semaphore.
   - `platform/{mod,tray,hotkeys,media_keys}.rs` — Win32 tray minimize/restore (`SW_MINIMIZE` + COM `ITaskbarList`), `wake_ui`, tray menu, global hotkeys (`Ctrl+Alt+...`), SMTC media controls.
   - `ui/{mod,theme,sidebar,eq_panel,mini_player}.rs` — Centralized `theme.rs` tokens/fonts/vector icons/audio widgets, `LayoutTier` responsive breakpoints, `MAIN_MIN_SIZE`, `paint_truncated_text`, and UI views.
 - `crates/ytfast-app/tests/windows_tray_e2e.rs` — Live Win32 E2E harness (tray hide/restore, mini-player toggle, clean quit, `GetProcessTimes`/`GetThreadTimes` hidden-CPU spin guard).

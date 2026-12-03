@@ -11,7 +11,9 @@ use ytfast_core::{
     AppDirs, CachedStreamRow, LibraryDb, LibrarySnapshot, PlaybackPhase, PlaybackSnapshot, Settings,
     Track, YouTubeLink,
 };
-use ytfast_youtube::{EXPIRY_MARGIN_SECS, ResolvedStream, YouTubeService, YtDlpStatus, now_unix_secs};
+use ytfast_youtube::{
+    EXPIRY_MARGIN_SECS, RadioMixBatch, ResolvedStream, YouTubeService, YtDlpStatus, now_unix_secs,
+};
 
 use crate::platform::wake_ui;
 
@@ -64,7 +66,13 @@ pub enum BackendCommand {
         force_refresh: bool,
     },
     PrefetchBatch(Vec<String>),
-    FetchRelated(String),
+    FetchRadioMix {
+        session_id: u64,
+        seed_id: String,
+        seed_duration_secs: Option<u64>,
+        continuation: Option<String>,
+        explicit: bool,
+    },
     Audio(AudioCommand),
     SaveSettings(Settings),
     ToggleLike(Track),
@@ -101,9 +109,16 @@ pub enum BackendEvent {
         generation: u64,
         track: Track,
     },
-    RelatedLoaded {
-        seed_id: String,
-        tracks: Vec<Track>,
+    RadioMixLoaded {
+        session_id: u64,
+        seed_duration_secs: Option<u64>,
+        used_continuation: bool,
+        batch: RadioMixBatch,
+    },
+    RadioMixFailed {
+        session_id: u64,
+        explicit: bool,
+        error: String,
     },
     LibraryUpdated(LibrarySnapshot),
     LocalPlaylistTracks {
@@ -228,6 +243,7 @@ impl Backend {
             let mut active_play_task: Option<JoinHandle<()>> = None;
             let mut active_play_video_id: Option<String> = None;
             let mut active_prefetch_tasks: HashMap<String, JoinHandle<()>> = HashMap::new();
+            let mut active_radio_task: Option<JoinHandle<()>> = None;
 
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
@@ -611,19 +627,41 @@ impl Backend {
                             active_prefetch_tasks.insert(video_id, handle);
                         }
                     }
-                    BackendCommand::FetchRelated(video_id) => {
+                    BackendCommand::FetchRadioMix {
+                        session_id,
+                        seed_id,
+                        seed_duration_secs,
+                        continuation,
+                        explicit,
+                    } => {
+                        if let Some(prev) = active_radio_task.take() {
+                            prev.abort();
+                        }
                         let yt = yt.clone();
                         let tx = event_tx.clone();
                         let ctx = ctx.clone();
-                        tokio::spawn(async move {
-                            if let Ok(tracks) = yt.related(&video_id, 12).await {
-                                let _ = tx.send(BackendEvent::RelatedLoaded {
-                                    seed_id: video_id,
-                                    tracks,
-                                });
-                                wake_ui(&ctx, main_hwnd);
+                        active_radio_task = Some(tokio::spawn(async move {
+                            let used_continuation = continuation.is_some();
+                            match yt.radio_mix(&seed_id, continuation.as_deref(), 25).await {
+                                Ok(batch) => {
+                                    let _ = tx.send(BackendEvent::RadioMixLoaded {
+                                        session_id,
+                                        seed_duration_secs,
+                                        used_continuation,
+                                        batch,
+                                    });
+                                }
+                                Err(e) => {
+                                    warn!(video_id = %seed_id, "Radio mix fetch failed: {e}");
+                                    let _ = tx.send(BackendEvent::RadioMixFailed {
+                                        session_id,
+                                        explicit,
+                                        error: e.to_string(),
+                                    });
+                                }
                             }
-                        });
+                            wake_ui(&ctx, main_hwnd);
+                        }));
                     }
                 }
             }

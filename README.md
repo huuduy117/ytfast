@@ -34,7 +34,8 @@ An ultra-lightweight, native Rust YouTube audio player for Windows — built for
 - **Pure Native Rust Stack** — Built with `egui` + `glow`, `symphonia`, and `cpal` (no Electron, Chromium, or WebView).
 - **Winamp-Style Mini Player (`Ctrl+M`)** — Compact hardware-style deck with phosphor LED spectrum/oscilloscope visualizer, `44 px` Shade mode strip, Always-on-Top pin, and stackable inline `EQ` and `PL` (Queue) drawers.
 - **10-Band Equalizer & DSP** — Winamp center frequencies (`60 Hz–16 kHz`), built-in & custom saved presets, stereo balance, mono downmix, and an 8 ms lookahead limiter to prevent boost clipping.
-- **Zero-Spin Windows System Tray** — Closing the window hides it to the system tray at 0% GPU while audio, autoplay, and prefetching keep running smoothly.
+- **Zero-Spin Windows System Tray** — Closing the window hides it to the system tray at 0% GPU while audio, Radio Mix autoplay, and prefetching keep running smoothly.
+- **Smart Autoplay & Radio Mix** — InnerTube `/next` music-focused Radio Mix (`RDAMVM`/`RD`) with infinite queue continuation at `<= 3` remaining tracks, session `visitorData` adaptation, smart deduplication/duration/artist-diversity filtering, player-bar Radio toggle, and one-click **Start Radio** on any track.
 - **Local Library & Stream Cache** — Bundled SQLite (`library.db`) for Liked Songs, Play History, Local Playlists, and unexpired stream URLs; atomic `settings.json` persistence with portable `ytfast-data/` directory support.
 - **Automatic Verified `yt-dlp` Fallback & Updater** — Resolves search, autoplay, playlists, and streams directly via InnerTube with automatic `yt-dlp` fallback and a built-in SHA-256 verified downloader/updater from official GitHub Releases.
 
@@ -107,8 +108,8 @@ The workspace is split into four focused crates:
 | :--- | :--- |
 | [`crates/ytfast-app`](crates/ytfast-app) | `egui`/`eframe` desktop UI, Winamp mini-player, Tokio backend router, Win32 tray/SMTC/global hotkeys, embedded assets & `.ico` resource builder |
 | [`crates/ytfast-audio`](crates/ytfast-audio) | Bounded 256 KiB HTTP Range streaming, `symphonia` 1-chunk probe decoder, 10-band biquad EQ, 8 ms lookahead limiter, lock-free spectrum/wave tap, `cpal` output |
-| [`crates/ytfast-core`](crates/ytfast-core) | Core models (`Track`, `EqSettings`, `PlayQueue`), YouTube link parser, SQLite `LibraryDb`, atomic `settings.json` & portable directory resolution |
-| [`crates/ytfast-youtube`](crates/ytfast-youtube) | InnerTube `/search`, `/next`, `/player`, `/browse` fast paths, singleflight stream resolver, expiry cache, `yt-dlp` fallback & SHA-256 verified updater |
+| [`crates/ytfast-core`](crates/ytfast-core) | Core models (`Track`, `EqSettings`, `PlayQueue`), Radio Mix filter/diversity pipeline, YouTube link parser, SQLite `LibraryDb`, atomic `settings.json` & portable directory resolution |
+| [`crates/ytfast-youtube`](crates/ytfast-youtube) | InnerTube `/search`, `/next` Radio Mix + continuation, `/player`, `/browse` fast paths, singleflight stream resolver, expiry cache, `yt-dlp` fallback & SHA-256 verified updater |
 
 For implementation details, profiling methodology, and optimization benchmarks, see:
 - [Development & Optimization History (English)](docs/DEVELOPMENT_AND_OPTIMIZATION.en.md)

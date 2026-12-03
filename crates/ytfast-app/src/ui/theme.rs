@@ -607,6 +607,7 @@ pub enum Icon {
     Collapse,
     Sidebar,
     More,
+    Radio,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -965,6 +966,24 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             let dx = w * 0.28;
             for offset in [-dx, 0.0, dx] {
                 painter.circle_filled(Pos2::new(c.x + offset, c.y), r, color);
+            }
+        }
+        Icon::Radio => {
+            let s = w.min(h);
+            painter.circle_filled(c, (s * 0.11).max(1.5), color);
+            for radius in [s * 0.27, s * 0.44] {
+                for base_angle in [0.0_f32, std::f32::consts::PI] {
+                    let span = std::f32::consts::FRAC_PI_4;
+                    let steps = 6usize;
+                    let pts: Vec<Pos2> = (0..=steps)
+                        .map(|i| {
+                            let t = i as f32 / steps as f32;
+                            let a = base_angle - span + t * (2.0 * span);
+                            Pos2::new(c.x + radius * a.cos(), c.y + radius * a.sin())
+                        })
+                        .collect();
+                    painter.add(Shape::line(pts, stroke));
+                }
             }
         }
     }

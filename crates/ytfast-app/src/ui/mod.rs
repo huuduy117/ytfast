@@ -22,6 +22,7 @@ pub enum UiAction {
     SelectView(ActiveView),
     SubmitQuery(String),
     PlayFromList { tracks: Vec<Track>, index: usize },
+    StartRadio(Track),
     PlayNext(Track),
     Enqueue(Track),
     JumpToQueue(usize),

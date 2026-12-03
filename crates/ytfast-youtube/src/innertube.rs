@@ -48,6 +48,13 @@ const PLAYER_PROFILES: [PlayerProfile; 1] = [PlayerProfile {
     os_version: "26.5.23O471",
 }];
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RadioMixBatch {
+    pub tracks: Vec<Track>,
+    pub continuation: Option<String>,
+    pub from_radio_mix: bool,
+}
+
 #[derive(Clone)]
 pub struct InnerTubeClient {
     http: Client,
@@ -67,7 +74,9 @@ impl InnerTubeClient {
     }
 
     fn store_visitor_data(&self, vd: String) {
-        if let Ok(mut guard) = self.visitor_data.write() {
+        if let Ok(mut guard) = self.visitor_data.write()
+            && guard.is_none()
+        {
             *guard = Some(vd);
         }
     }
@@ -144,27 +153,61 @@ impl InnerTubeClient {
     }
 
     fn client_context() -> Value {
-        json!({
-            "client": {
-                "clientName": "WEB",
-                "clientVersion": "2.20251101.00.00",
-                "hl": "en",
-                "gl": "US"
-            }
-        })
+        Self::client_context_with_visitor(None)
+    }
+
+    fn client_context_with_visitor(visitor_data: Option<&str>) -> Value {
+        let mut client = json!({
+            "clientName": "WEB",
+            "clientVersion": "2.20251101.00.00",
+            "hl": "en",
+            "gl": "US"
+        });
+        if let (Some(vd), Some(obj)) = (visitor_data, client.as_object_mut()) {
+            obj.insert("visitorData".to_owned(), json!(vd));
+        }
+        json!({ "client": client })
+    }
+
+    async fn post_next(&self, mut payload: Value) -> Result<Value> {
+        let visitor_data = self.cached_visitor_data();
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "context".to_owned(),
+                Self::client_context_with_visitor(visitor_data.as_deref()),
+            );
+        }
+        let mut req = self.http.post(INNERTUBE_NEXT).timeout(API_TIMEOUT);
+        if let Some(vd) = &visitor_data {
+            req = req.header("X-Goog-Visitor-Id", vd);
+        }
+        let resp: Value = req
+            .json(&payload)
+            .send()
+            .await
+            .context("InnerTube next request failed")?
+            .error_for_status()?
+            .json()
+            .await
+            .context("InnerTube next JSON decode failed")?;
+
+        self.record_visitor_data(&resp);
+        Ok(resp)
     }
 
     pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<Track>> {
+        let visitor_data = self.cached_visitor_data();
         let body = json!({
-            "context": Self::client_context(),
+            "context": Self::client_context_with_visitor(visitor_data.as_deref()),
             "query": query,
             // Restrict to videos (skip channels/shelves when possible).
             "params": "EgIQAQ%3D%3D"
         });
-        let resp: Value = self
-            .http
-            .post(INNERTUBE_SEARCH)
-            .timeout(API_TIMEOUT)
+        let mut req = self.http.post(INNERTUBE_SEARCH).timeout(API_TIMEOUT);
+        if let Some(vd) = &visitor_data {
+            req = req.header("X-Goog-Visitor-Id", vd);
+        }
+        let resp: Value = req
             .json(&body)
             .send()
             .await
@@ -178,32 +221,65 @@ impl InnerTubeClient {
         Ok(extract_tracks(&resp, "videoRenderer", limit))
     }
 
-    pub async fn related(&self, video_id: &str, limit: usize) -> Result<Vec<Track>> {
-        let body = json!({
-            "context": Self::client_context(),
-            "videoId": video_id,
-            "playlistId": format!("RD{video_id}")
-        });
-        let resp: Value = self
-            .http
-            .post(INNERTUBE_NEXT)
-            .timeout(API_TIMEOUT)
-            .json(&body)
-            .send()
-            .await
-            .context("InnerTube next request failed")?
-            .error_for_status()?
-            .json()
-            .await
-            .context("InnerTube next JSON decode failed")?;
-
-        self.record_visitor_data(&resp);
-        let mut tracks = extract_tracks(&resp, "playlistPanelVideoRenderer", limit);
-        if tracks.is_empty() {
-            tracks = extract_tracks(&resp, "compactVideoRenderer", limit);
+    pub async fn radio_mix(
+        &self,
+        video_id: &str,
+        continuation: Option<&str>,
+        limit: usize,
+    ) -> Result<RadioMixBatch> {
+        if let Some(token) = continuation.map(str::trim).filter(|s| !s.is_empty())
+            && let Ok(resp) = self.post_next(json!({ "continuation": token })).await
+        {
+            let batch = parse_radio_mix_response(&resp, Some(video_id), limit);
+            if !batch.tracks.is_empty() {
+                return Ok(batch);
+            }
         }
-        tracks.retain(|t| t.id != video_id);
-        Ok(tracks)
+
+        let mut watch_next_fallback: Option<RadioMixBatch> = None;
+
+        if let Ok(resp1) = self
+            .post_next(json!({
+                "videoId": video_id,
+                "playlistId": format!("RDAMVM{video_id}")
+            }))
+            .await
+        {
+            let batch1 = parse_radio_mix_response(&resp1, Some(video_id), limit);
+            if batch1.from_radio_mix && !batch1.tracks.is_empty() {
+                return Ok(batch1);
+            }
+            if !batch1.tracks.is_empty() {
+                watch_next_fallback = Some(batch1);
+            }
+        }
+
+        if let Ok(resp2) = self
+            .post_next(json!({
+                "videoId": video_id,
+                "playlistId": format!("RD{video_id}")
+            }))
+            .await
+        {
+            let batch2 = parse_radio_mix_response(&resp2, Some(video_id), limit);
+            if batch2.from_radio_mix && !batch2.tracks.is_empty() {
+                return Ok(batch2);
+            }
+            if watch_next_fallback.is_none() && !batch2.tracks.is_empty() {
+                watch_next_fallback = Some(batch2);
+            }
+        }
+
+        if let Some(fallback) = watch_next_fallback {
+            return Ok(fallback);
+        }
+
+        let resp3 = self.post_next(json!({ "videoId": video_id })).await?;
+        Ok(parse_radio_mix_response(&resp3, Some(video_id), limit))
+    }
+
+    pub async fn related(&self, video_id: &str, limit: usize) -> Result<Vec<Track>> {
+        Ok(self.radio_mix(video_id, None, limit).await?.tracks)
     }
 
     pub async fn player(&self, video_id: &str) -> Result<ResolvedStream> {
@@ -331,14 +407,16 @@ impl InnerTubeClient {
         } else {
             format!("VL{playlist_id}")
         };
+        let visitor_data = self.cached_visitor_data();
         let body = json!({
-            "context": Self::client_context(),
+            "context": Self::client_context_with_visitor(visitor_data.as_deref()),
             "browseId": browse_id
         });
-        let resp: Value = self
-            .http
-            .post(INNERTUBE_BROWSE)
-            .timeout(BROWSE_TIMEOUT)
+        let mut req = self.http.post(INNERTUBE_BROWSE).timeout(BROWSE_TIMEOUT);
+        if let Some(vd) = &visitor_data {
+            req = req.header("X-Goog-Visitor-Id", vd);
+        }
+        let resp: Value = req
             .json(&body)
             .send()
             .await
@@ -627,8 +705,128 @@ fn extract_tracks(root: &Value, renderer_key: &str, limit: usize) -> Vec<Track> 
     out
 }
 
+pub(crate) fn parse_radio_mix_response(
+    resp: &Value,
+    exclude_video_id: Option<&str>,
+    limit: usize,
+) -> RadioMixBatch {
+    let fetch_limit = limit.saturating_add(1);
+    let mut tracks = extract_tracks(resp, "playlistPanelVideoRenderer", fetch_limit);
+    if let Some(excluded) = exclude_video_id {
+        tracks.retain(|t| t.id != excluded);
+    }
+    tracks.truncate(limit);
+    if !tracks.is_empty() {
+        return RadioMixBatch {
+            tracks,
+            continuation: extract_radio_continuation(resp),
+            from_radio_mix: true,
+        };
+    }
+
+    let mut fallback = extract_tracks(resp, "compactVideoRenderer", fetch_limit);
+    if let Some(excluded) = exclude_video_id {
+        fallback.retain(|t| t.id != excluded);
+    }
+    fallback.truncate(limit);
+    RadioMixBatch {
+        tracks: fallback,
+        continuation: None,
+        from_radio_mix: false,
+    }
+}
+
+fn extract_radio_continuation(root: &Value) -> Option<String> {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            Value::Object(map) => {
+                if let Some(panel) = map
+                    .get("playlistPanelRenderer")
+                    .or_else(|| map.get("playlistPanelContinuation"))
+                    && let Some(token) = continuation_from_panel(panel)
+                {
+                    return Some(token);
+                }
+                for val in map.values().rev() {
+                    stack.push(val);
+                }
+            }
+            Value::Array(arr) => {
+                for val in arr.iter().rev() {
+                    stack.push(val);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let endpoints = root
+        .get("onResponseReceivedEndpoints")
+        .and_then(Value::as_array)?;
+    for ep in endpoints {
+        let Some(action) = ep.get("appendContinuationItemsAction") else {
+            continue;
+        };
+        let is_comments = action
+            .get("targetId")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id.to_ascii_lowercase().contains("comment"));
+        if is_comments {
+            continue;
+        }
+        if let Some(items) = action.get("continuationItems").and_then(Value::as_array) {
+            for item in items {
+                if let Some(token) = continuation_from_item_renderer(item) {
+                    return Some(token);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn continuation_from_panel(panel: &Value) -> Option<String> {
+    if let Some(continuations) = panel.get("continuations").and_then(Value::as_array) {
+        for entry in continuations {
+            let token = entry
+                .get("nextRadioContinuationData")
+                .or_else(|| entry.get("nextContinuationData"))
+                .or_else(|| entry.get("reloadContinuationData"))
+                .and_then(|d| d.get("continuation"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(token) = token {
+                return Some(token.to_owned());
+            }
+        }
+    }
+    if let Some(contents) = panel.get("contents").and_then(Value::as_array) {
+        for item in contents {
+            if let Some(token) = continuation_from_item_renderer(item) {
+                return Some(token);
+            }
+        }
+    }
+    None
+}
+
+fn continuation_from_item_renderer(item: &Value) -> Option<String> {
+    item.get("continuationItemRenderer")
+        .and_then(|c| c.get("continuationEndpoint"))
+        .and_then(|e| e.get("continuationCommand"))
+        .and_then(|cmd| cmd.get("token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 fn parse_renderer(v: &Value) -> Option<Track> {
-    if v.get("isPlayable").and_then(Value::as_bool) == Some(false) {
+    if v.get("isPlayable").and_then(Value::as_bool) == Some(false)
+        || v.get("unplayableText").is_some()
+    {
         return None;
     }
     let id = v.get("videoId")?.as_str()?.to_owned();
@@ -851,5 +1049,194 @@ mod tests {
             parse_sw_js_visitor_data(fallback).as_deref(),
             Some("CgtGYWxsYmFja1Zpc2l0b3Ix")
         );
+    }
+
+    #[test]
+    fn parses_radio_mix_playlist_panel_and_continuation() {
+        let sample = json!({
+            "contents": {
+                "twoColumnWatchNextResults": {
+                    "results": {
+                        "results": {
+                            "contents": [{
+                                "itemSectionRenderer": {
+                                    "contents": [{
+                                        "continuationItemRenderer": {
+                                            "continuationEndpoint": {
+                                                "continuationCommand": { "token": "COMMENT_TOKEN_IGNORE" }
+                                            }
+                                        }
+                                    }]
+                                }
+                            }]
+                        }
+                    },
+                    "playlist": {
+                        "playlist": {
+                            "title": "My Mix",
+                            "contents": [
+                                {
+                                    "playlistPanelVideoRenderer": {
+                                        "videoId": "seed1111111",
+                                        "title": { "simpleText": "Seed Track" },
+                                        "shortBylineText": { "runs": [{ "text": "Artist Seed" }] },
+                                        "lengthText": { "simpleText": "3:20" }
+                                    }
+                                },
+                                {
+                                    "playlistPanelVideoRenderer": {
+                                        "videoId": "mix22222222",
+                                        "title": { "runs": [{ "text": "Next Mix Song" }] },
+                                        "longBylineText": { "runs": [{ "text": "Artist Two" }] },
+                                        "lengthText": { "simpleText": "4:05" }
+                                    }
+                                },
+                                {
+                                    "playlistPanelVideoRenderer": {
+                                        "videoId": "unplay33333",
+                                        "title": { "simpleText": "Blocked" },
+                                        "unplayableText": { "simpleText": "Unavailable" }
+                                    }
+                                }
+                            ],
+                            "continuations": [{
+                                "nextRadioContinuationData": {
+                                    "continuation": "RADIO_CONT_TOKEN_1"
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        // Wrap in playlistPanelRenderer key like real InnerTube /next payload
+        let wrapped = json!({
+            "contents": {
+                "twoColumnWatchNextResults": {
+                    "results": sample["contents"]["twoColumnWatchNextResults"]["results"],
+                    "playlist": {
+                        "playlistPanelRenderer": sample["contents"]["twoColumnWatchNextResults"]["playlist"]["playlist"]
+                    }
+                }
+            }
+        });
+
+        let batch = parse_radio_mix_response(&wrapped, Some("seed1111111"), 25);
+        assert!(batch.from_radio_mix);
+        assert_eq!(batch.continuation.as_deref(), Some("RADIO_CONT_TOKEN_1"));
+        assert_eq!(batch.tracks.len(), 1);
+        assert_eq!(batch.tracks[0].id, "mix22222222");
+        assert_eq!(batch.tracks[0].channel, "Artist Two");
+        assert_eq!(batch.tracks[0].duration_secs, Some(245));
+    }
+
+    #[test]
+    fn parses_radio_mix_continuation_append_items() {
+        let sample = json!({
+            "onResponseReceivedEndpoints": [
+                {
+                    "appendContinuationItemsAction": {
+                        "targetId": "comments-section",
+                        "continuationItems": [{
+                            "continuationItemRenderer": {
+                                "continuationEndpoint": {
+                                    "continuationCommand": { "token": "COMMENT_TOKEN" }
+                                }
+                            }
+                        }]
+                    }
+                },
+                {
+                    "appendContinuationItemsAction": {
+                        "targetId": "playlist-panel-items",
+                        "continuationItems": [
+                            {
+                                "playlistPanelVideoRenderer": {
+                                    "videoId": "cont4444444",
+                                    "title": { "simpleText": "Continued Track" },
+                                    "shortBylineText": { "runs": [{ "text": "Artist Cont" }] },
+                                    "lengthText": { "simpleText": "2:50" }
+                                }
+                            },
+                            {
+                                "continuationItemRenderer": {
+                                    "continuationEndpoint": {
+                                        "continuationCommand": { "token": "RADIO_CONT_TOKEN_2" }
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                }
+            ]
+        });
+
+        let batch = parse_radio_mix_response(&sample, Some("seed1111111"), 25);
+        assert!(batch.from_radio_mix);
+        assert_eq!(batch.continuation.as_deref(), Some("RADIO_CONT_TOKEN_2"));
+        assert_eq!(batch.tracks.len(), 1);
+        assert_eq!(batch.tracks[0].id, "cont4444444");
+    }
+
+    #[test]
+    fn falls_back_to_watch_next_compact_video_renderer() {
+        let sample = json!({
+            "contents": {
+                "twoColumnWatchNextResults": {
+                    "secondaryResults": {
+                        "secondaryResults": {
+                            "results": [
+                                {
+                                    "compactVideoRenderer": {
+                                        "videoId": "seed1111111",
+                                        "title": { "simpleText": "Seed Podcast" },
+                                        "longBylineText": { "runs": [{ "text": "Podcaster" }] },
+                                        "lengthText": { "simpleText": "45:00" }
+                                    }
+                                },
+                                {
+                                    "compactVideoRenderer": {
+                                        "videoId": "rec55555555",
+                                        "title": { "simpleText": "Related Talk" },
+                                        "shortBylineText": { "runs": [{ "text": "Speaker B" }] },
+                                        "lengthText": { "simpleText": "12:10" }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+
+        let batch = parse_radio_mix_response(&sample, Some("seed1111111"), 25);
+        assert!(!batch.from_radio_mix);
+        assert_eq!(batch.continuation, None);
+        assert_eq!(batch.tracks.len(), 1);
+        assert_eq!(batch.tracks[0].id, "rec55555555");
+        assert_eq!(batch.tracks[0].channel, "Speaker B");
+        assert_eq!(batch.tracks[0].duration_secs, Some(730));
+    }
+
+    #[test]
+    fn persists_single_session_visitor_data() {
+        let client = InnerTubeClient::new(Client::new());
+        assert!(client.cached_visitor_data().is_none());
+
+        client.record_visitor_data(&json!({
+            "responseContext": { "visitorData": "CgtFIRST_SESSION_TOKEN" }
+        }));
+        client.record_visitor_data(&json!({
+            "responseContext": { "visitorData": "CgtSECOND_SHOULD_NOT_OVERWRITE" }
+        }));
+
+        assert_eq!(
+            client.cached_visitor_data().as_deref(),
+            Some("CgtFIRST_SESSION_TOKEN")
+        );
+        let ctx = InnerTubeClient::client_context_with_visitor(
+            client.cached_visitor_data().as_deref(),
+        );
+        assert_eq!(ctx["client"]["visitorData"], "CgtFIRST_SESSION_TOKEN");
     }
 }
