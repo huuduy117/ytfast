@@ -2,7 +2,7 @@
 
 An ultra-lightweight, native Rust YouTube audio player for Windows — built for gaming and low-overhead background listening with zero browser bloat.
 
-[![Release v1.0](https://img.shields.io/badge/release-v1.0-E5484D?style=flat-square)](https://github.com/huuduy117/ytfast/releases)
+[![Release v1.1](https://img.shields.io/badge/release-v1.1-E5484D?style=flat-square)](https://github.com/huuduy117/ytfast/releases)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%20x64-0078D6?style=flat-square)](https://github.com/huuduy117/ytfast/releases)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust%202024-DEA584?style=flat-square)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-30A46C?style=flat-square)](LICENSE)
