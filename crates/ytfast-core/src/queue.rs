@@ -9,6 +9,9 @@ const MAX_HISTORY: usize = 100;
 pub struct PlayQueue {
     current: Option<Track>,
     upcoming: VecDeque<Track>,
+    /// Number of leading tracks in `upcoming` added explicitly (playlist or manual Add/Next);
+    /// indices `manual_upcoming_len..` are auto-generated Radio Mix tracks.
+    manual_upcoming_len: usize,
     history: VecDeque<Track>,
     pub repeat: RepeatMode,
     pub autoplay: bool,
@@ -19,6 +22,7 @@ impl Default for PlayQueue {
         Self {
             current: None,
             upcoming: VecDeque::new(),
+            manual_upcoming_len: 0,
             history: VecDeque::new(),
             repeat: RepeatMode::Off,
             autoplay: true,
@@ -33,6 +37,10 @@ impl PlayQueue {
 
     pub fn upcoming(&self) -> &VecDeque<Track> {
         &self.upcoming
+    }
+
+    pub fn manual_upcoming_len(&self) -> usize {
+        self.manual_upcoming_len
     }
 
     pub fn peek_next(&self) -> Option<&Track> {
@@ -87,34 +95,50 @@ impl PlayQueue {
         let first = iter.next()?;
         self.current = Some(first.clone());
         self.upcoming.extend(iter);
+        self.manual_upcoming_len = self.upcoming.len();
         Some(first)
     }
 
-    pub fn enqueue(&mut self, track: Track) {
-        self.upcoming.push_back(track);
-    }
-
-    pub fn play_next(&mut self, track: Track) {
-        self.upcoming.push_front(track);
-    }
-
-    pub fn remove_upcoming(&mut self, index: usize) -> Option<Track> {
-        self.upcoming.remove(index)
-    }
-
-    pub fn clear_upcoming(&mut self) {
-        self.upcoming.clear();
-    }
-
-    /// Replaces the upcoming queue, starts playing `seed`, and enables Autoplay Radio.
-    pub fn start_radio(&mut self, seed: Track) -> Track {
+    /// Clears `upcoming` and plays `track` as a single seed without altering `autoplay`.
+    pub fn play_single(&mut self, track: Track) -> Track {
         if let Some(prev) = self.current.take() {
             self.push_history(prev);
         }
         self.upcoming.clear();
-        self.current = Some(seed.clone());
+        self.manual_upcoming_len = 0;
+        self.current = Some(track.clone());
+        track
+    }
+
+    pub fn enqueue(&mut self, track: Track) {
+        let idx = self.manual_upcoming_len.min(self.upcoming.len());
+        self.upcoming.insert(idx, track);
+        self.manual_upcoming_len = idx + 1;
+    }
+
+    pub fn play_next(&mut self, track: Track) {
+        self.upcoming.push_front(track);
+        self.manual_upcoming_len = (self.manual_upcoming_len + 1).min(self.upcoming.len());
+    }
+
+    pub fn remove_upcoming(&mut self, index: usize) -> Option<Track> {
+        let removed = self.upcoming.remove(index)?;
+        if index < self.manual_upcoming_len {
+            self.manual_upcoming_len -= 1;
+        }
+        Some(removed)
+    }
+
+    pub fn clear_upcoming(&mut self) {
+        self.upcoming.clear();
+        self.manual_upcoming_len = 0;
+    }
+
+    /// Replaces the upcoming queue, starts playing `seed`, and enables Autoplay Radio.
+    pub fn start_radio(&mut self, seed: Track) -> Track {
+        let track = self.play_single(seed);
         self.autoplay = true;
-        seed
+        track
     }
 
     /// Returns the track best representing the end of the current queue (last upcoming, or current).
@@ -168,9 +192,14 @@ impl PlayQueue {
             return self.current.clone();
         }
         if let Some(next) = self.upcoming.pop_front() {
+            let was_manual = self.manual_upcoming_len > 0;
+            self.manual_upcoming_len = self.manual_upcoming_len.saturating_sub(1);
             if let Some(prev) = self.current.replace(next.clone()) {
                 if self.repeat == RepeatMode::All {
                     self.upcoming.push_back(prev.clone());
+                    if was_manual && self.manual_upcoming_len == self.upcoming.len() - 1 {
+                        self.manual_upcoming_len += 1;
+                    }
                 }
                 self.push_history(prev);
             }
@@ -186,6 +215,7 @@ impl PlayQueue {
         let prev = self.history.pop_back()?;
         if let Some(curr) = self.current.replace(prev.clone()) {
             self.upcoming.push_front(curr);
+            self.manual_upcoming_len = (self.manual_upcoming_len + 1).min(self.upcoming.len());
         }
         Some(prev)
     }
@@ -195,6 +225,9 @@ impl PlayQueue {
             return None;
         }
         let target = self.upcoming.remove(index)?;
+        if index < self.manual_upcoming_len {
+            self.manual_upcoming_len -= 1;
+        }
         if let Some(prev) = self.current.replace(target.clone()) {
             self.push_history(prev);
         }
@@ -335,5 +368,75 @@ mod tests {
         assert!(ids.contains("seed"));
         assert!(ids.contains("next1"));
         assert!(!ids.contains("old"));
+    }
+
+    #[test]
+    fn play_single_seeds_only_clicked_track_and_radio_mix_populates_upcoming() {
+        let mut q = PlayQueue::default();
+        // Simulate prior playlist tracks in upcoming
+        q.replace_with_list(vec![track("old1"), track("old2"), track("old3")], 0);
+        assert_eq!(q.upcoming().len(), 2);
+
+        // Clicking a search result calls play_single -> must NOT enqueue other search results
+        let clicked = track("search_hit");
+        q.play_single(clicked);
+        assert_eq!(q.current().map(|t| t.id.as_str()), Some("search_hit"));
+        assert!(q.upcoming().is_empty());
+        assert_eq!(q.manual_upcoming_len(), 0);
+        assert_eq!(q.seed_track().map(|t| t.id.as_str()), Some("search_hit"));
+
+        // Radio Mix arrives and populates Up Next
+        q.extend_upcoming([track("radio1"), track("radio2")]);
+        let upcoming_ids: Vec<&str> = q.upcoming().iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(upcoming_ids, vec!["radio1", "radio2"]);
+        assert_eq!(q.manual_upcoming_len(), 0);
+        assert_eq!(q.advance(true).map(|t| t.id), Some("radio1".into()));
+    }
+
+    #[test]
+    fn replace_with_list_preserves_full_playlist_order_and_appends_radio_at_end() {
+        let mut q = PlayQueue::default();
+        let playlist = vec![track("p1"), track("p2"), track("p3"), track("p4")];
+        let first = q.replace_with_list(playlist, 1).unwrap();
+        assert_eq!(first.id, "p2");
+        assert_eq!(q.manual_upcoming_len(), 2);
+
+        // Radio continuation at <= 3 tracks appends after p3, p4
+        q.extend_upcoming([track("radio1"), track("radio2")]);
+        let ids: Vec<&str> = q.upcoming().iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["p3", "p4", "radio1", "radio2"]);
+        assert_eq!(q.manual_upcoming_len(), 2);
+    }
+
+    #[test]
+    fn manual_queue_actions_play_before_radio_mix_tracks() {
+        let mut q = PlayQueue::default();
+        q.play_single(track("seed"));
+        q.extend_upcoming([track("radio1"), track("radio2")]);
+
+        // Add to Queue inserts before Radio Mix tracks (in FIFO order among manual tracks)
+        q.enqueue(track("manual1"));
+        q.enqueue(track("manual2"));
+        // Play Next inserts at the very front
+        q.play_next(track("next_up"));
+
+        let ids: Vec<&str> = q.upcoming().iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["next_up", "manual1", "manual2", "radio1", "radio2"]);
+        assert_eq!(q.manual_upcoming_len(), 3);
+
+        // Removing a manual item updates manual_upcoming_len; next Add to Queue still precedes Radio
+        assert_eq!(q.remove_upcoming(1).map(|t| t.id), Some("manual1".into()));
+        assert_eq!(q.manual_upcoming_len(), 2);
+        q.enqueue(track("manual3"));
+        let ids2: Vec<&str> = q.upcoming().iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids2, vec!["next_up", "manual2", "manual3", "radio1", "radio2"]);
+
+        // Advancing plays all manual tracks before Radio Mix tracks
+        assert_eq!(q.advance(true).map(|t| t.id), Some("next_up".into()));
+        assert_eq!(q.jump_to_upcoming(0).map(|t| t.id), Some("manual2".into()));
+        assert_eq!(q.manual_upcoming_len(), 1);
+        assert_eq!(q.advance(true).map(|t| t.id), Some("manual3".into()));
+        assert_eq!(q.manual_upcoming_len(), 0);
+        assert_eq!(q.advance(true).map(|t| t.id), Some("radio1".into()));
     }
 }

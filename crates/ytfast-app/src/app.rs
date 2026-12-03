@@ -55,7 +55,8 @@ pub struct YtFastApp {
     radio_continuation: Option<String>,
     autoplay_fetch_in_flight: bool,
     autoplay_consecutive_empty: u8,
-    autoplay_advance_on_load: bool,
+    pending_radio_advance: Option<bool>,
+    pending_video_link_gen: Option<u64>,
     show_eq: bool,
     show_sidebar: bool,
     show_queue: bool,
@@ -123,7 +124,8 @@ impl YtFastApp {
             radio_continuation: None,
             autoplay_fetch_in_flight: false,
             autoplay_consecutive_empty: 0,
-            autoplay_advance_on_load: false,
+            pending_radio_advance: None,
+            pending_video_link_gen: None,
             show_eq: false,
             show_sidebar: true,
             show_queue: true,
@@ -236,6 +238,7 @@ impl YtFastApp {
                     tracks,
                 } => {
                     self.loading_search = false;
+                    self.pending_video_link_gen = None;
                     self.search_title = format!("Playlist: {title}");
                     self.imported_playlist = Some((title, source_url));
                     self.active_view = ActiveView::Search;
@@ -249,7 +252,13 @@ impl YtFastApp {
                 BackendEvent::TrackMetadata { generation, track } => {
                     if generation == self.generation {
                         self.session_played_ids.insert(track.id.clone());
-                        if self.queue.current().map(|t| t.id.as_str()) != Some(track.id.as_str()) {
+                        if self.pending_video_link_gen == Some(generation) {
+                            self.pending_video_link_gen = None;
+                            self.loading_search = false;
+                            self.queue.play_single(track.clone());
+                        } else if self.queue.current().map(|t| t.id.as_str())
+                            != Some(track.id.as_str())
+                        {
                             self.queue.play_now(track.clone());
                         }
                         self.backend.send(BackendCommand::RecordPlay(track));
@@ -268,6 +277,7 @@ impl YtFastApp {
                     }
                     self.autoplay_fetch_in_flight = false;
                     if !self.queue.autoplay {
+                        self.pending_radio_advance = None;
                         continue;
                     }
 
@@ -289,13 +299,10 @@ impl YtFastApp {
                     if added > 0 {
                         self.autoplay_consecutive_empty = 0;
                         self.prefetch_upcoming();
-                        if self.autoplay_advance_on_load
-                            && self.snapshot.phase == PlaybackPhase::Stopped
+                        if let Some(manual) = self.pending_radio_advance.take()
+                            && let Some(next) = self.queue.advance(manual)
                         {
-                            self.autoplay_advance_on_load = false;
-                            if let Some(next) = self.queue.advance(false) {
-                                self.start_playback(next, None, false);
-                            }
+                            self.start_playback(next, None, false);
                         }
                     } else {
                         self.radio_continuation = None;
@@ -304,7 +311,7 @@ impl YtFastApp {
                         if used_continuation && self.autoplay_consecutive_empty == 1 {
                             self.maybe_fetch_autoplay(false);
                         } else {
-                            self.autoplay_advance_on_load = false;
+                            self.pending_radio_advance = None;
                         }
                     }
                 }
@@ -320,7 +327,7 @@ impl YtFastApp {
                     self.radio_continuation = None;
                     self.autoplay_consecutive_empty =
                         self.autoplay_consecutive_empty.saturating_add(1);
-                    self.autoplay_advance_on_load = false;
+                    self.pending_radio_advance = None;
                     if explicit {
                         self.set_error_notice(format!("Could not load Radio Mix: {error}"));
                     }
@@ -373,7 +380,7 @@ impl YtFastApp {
                                 self.start_playback(next, None, false);
                             } else if self.queue.autoplay {
                                 self.snapshot.phase = PlaybackPhase::Stopped;
-                                self.autoplay_advance_on_load = true;
+                                self.pending_radio_advance = Some(false);
                                 self.maybe_fetch_autoplay(false);
                             }
                         }
@@ -411,6 +418,7 @@ impl YtFastApp {
                 },
                 BackendEvent::Error(msg) => {
                     self.loading_search = false;
+                    self.pending_video_link_gen = None;
                     self.set_error_notice(msg);
                 }
             }
@@ -437,7 +445,8 @@ impl YtFastApp {
         if !force_refresh {
             self.expired_retry_video_id = None;
         }
-        self.autoplay_advance_on_load = false;
+        self.pending_radio_advance = None;
+        self.pending_video_link_gen = None;
         self.autoplay_consecutive_empty = 0;
         self.session_played_ids.insert(track.id.clone());
 
@@ -456,7 +465,7 @@ impl YtFastApp {
         self.radio_continuation = None;
         self.autoplay_fetch_in_flight = false;
         self.autoplay_consecutive_empty = 0;
-        self.autoplay_advance_on_load = false;
+        self.pending_radio_advance = None;
     }
 
     fn maybe_fetch_autoplay(&mut self, explicit: bool) {
@@ -526,6 +535,9 @@ impl YtFastApp {
                         self.generation += 1;
                         if matches!(link, ytfast_core::YouTubeLink::Video { .. }) {
                             self.reset_radio_session();
+                            self.pending_video_link_gen = Some(self.generation);
+                        } else {
+                            self.pending_video_link_gen = None;
                         }
                         self.backend.send(BackendCommand::OpenLink {
                             generation: self.generation,
@@ -533,6 +545,7 @@ impl YtFastApp {
                         });
                     } else {
                         self.loading_search = true;
+                        self.pending_video_link_gen = None;
                         self.backend.send(BackendCommand::Search(q));
                     }
                 }
@@ -541,6 +554,11 @@ impl YtFastApp {
                     if let Some(first) = self.queue.replace_with_list(tracks, index) {
                         self.start_playback(first, None, false);
                     }
+                }
+                UiAction::PlaySeedTrack(track) => {
+                    self.reset_radio_session();
+                    let seed = self.queue.play_single(track);
+                    self.start_playback(seed, None, false);
                 }
                 UiAction::StartRadio(track) => {
                     let seed = self.queue.start_radio(track);
@@ -643,6 +661,7 @@ impl YtFastApp {
                     PlaybackPhase::Loading => {}
                 },
                 UiAction::Stop => {
+                    self.pending_radio_advance = None;
                     self.snapshot.phase = PlaybackPhase::Stopped;
                     self.snapshot.position_secs = 0.0;
                     self.backend.send(BackendCommand::Audio(AudioCommand::Stop));
@@ -651,12 +670,13 @@ impl YtFastApp {
                     if let Some(next) = self.queue.advance(true) {
                         self.start_playback(next, None, false);
                     } else if self.queue.autoplay {
-                        self.snapshot.phase = PlaybackPhase::Stopped;
-                        self.autoplay_advance_on_load = true;
+                        self.pending_radio_advance = Some(true);
+                        self.set_info_notice("Loading next Radio track...");
                         self.maybe_fetch_autoplay(true);
                     }
                 }
                 UiAction::PreviousTrack => {
+                    self.pending_radio_advance = None;
                     if self.snapshot.position_secs > 3.0 {
                         self.backend
                             .send(BackendCommand::Audio(AudioCommand::Seek(0.0)));
@@ -700,7 +720,7 @@ impl YtFastApp {
                         self.maybe_fetch_autoplay(false);
                     } else {
                         self.radio_continuation = None;
-                        self.autoplay_advance_on_load = false;
+                        self.pending_radio_advance = None;
                     }
                 }
                 UiAction::ToggleCloseToTray => {
@@ -1776,6 +1796,8 @@ impl YtFastApp {
                                     }
 
                                     let current_id = self.queue.current().map(|t| t.id.as_str());
+                                    let play_as_single_seed = self.active_view == ActiveView::Search
+                                        && self.imported_playlist.is_none();
                                     for (idx, track) in tracks.iter().enumerate() {
                                         let is_playing = current_id == Some(track.id.as_str());
                                         let is_liked = self.library.liked_ids.contains(&track.id);
@@ -1784,6 +1806,7 @@ impl YtFastApp {
                                             idx,
                                             track,
                                             tracks,
+                                            play_as_single_seed,
                                             is_playing,
                                             is_liked,
                                             local_pl_id,
@@ -2032,6 +2055,7 @@ fn draw_track_row(
     idx: usize,
     track: &Track,
     tracks: &[Track],
+    play_as_single_seed: bool,
     is_playing: bool,
     is_liked: bool,
     local_pl_id: Option<i64>,
@@ -2095,10 +2119,14 @@ fn draw_track_row(
                     );
                 }
                 if idx_resp.clicked() {
-                    actions.push(UiAction::PlayFromList {
-                        tracks: tracks.to_vec(),
-                        index: idx,
-                    });
+                    if play_as_single_seed {
+                        actions.push(UiAction::PlaySeedTrack(track.clone()));
+                    } else {
+                        actions.push(UiAction::PlayFromList {
+                            tracks: tracks.to_vec(),
+                            index: idx,
+                        });
+                    }
                 }
 
                 // Like heart button
@@ -2154,10 +2182,14 @@ fn draw_track_row(
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .on_hover_text(&track.title);
                         if title_resp.double_clicked() {
-                            actions.push(UiAction::PlayFromList {
-                                tracks: tracks.to_vec(),
-                                index: idx,
-                            });
+                            if play_as_single_seed {
+                                actions.push(UiAction::PlaySeedTrack(track.clone()));
+                            } else {
+                                actions.push(UiAction::PlayFromList {
+                                    tracks: tracks.to_vec(),
+                                    index: idx,
+                                });
+                            }
                         }
                         title_resp.context_menu(|ui| {
                             if ui.button("Start Radio").clicked() {

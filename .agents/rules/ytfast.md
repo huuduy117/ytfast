@@ -23,7 +23,7 @@ Native Rust desktop YouTube audio player & Winamp-style mini-deck built for mini
   - `model.rs` — `Track`, `PlaybackPhase`, `PlaybackSnapshot`, `EqSettings`/`EqPreset`, `RepeatMode`, `VisualizerMode`, `format_time`.
   - `link.rs` — YouTube / YouTube Music watch, short, and playlist URL parser.
   - `autoplay.rs` — Pure client-side Radio Mix candidate filter (`AutoplayFilterConfig`, deduplication, 60s–15m duration guard with long-seed bypass, and ≤2 consecutive channel diversity reordering).
-  - `queue.rs` — `PlayQueue` (upcoming/history navigation, `peek_upcoming` multi-track prefetch peeking, `start_radio` / `seed_track` / `tail_channels` helpers, repeat modes, autoplay deduplication).
+  - `queue.rs` — `PlayQueue` (two-tier `manual_upcoming_len` keeping explicit Add/Next/playlist tracks ahead of Radio Mix, `play_single` single-seed playback, `peek_upcoming` prefetch peeking, `start_radio` / `seed_track` / `tail_channels`, repeat modes).
   - `db.rs` — SQLite `LibraryDb` (`library.db`: Liked Songs, Play History, Local Playlists, and persistent unexpired `stream_cache`).
   - `settings.rs` — `AppDirs` (`YTFAST_DATA_DIR`, portable `ytfast-data/`, OS data dir) & atomic `settings.json` persistence.
 - `crates/ytfast-youtube/src/`
