@@ -212,4 +212,4 @@ Removed `ViewportCommand::Visible(false)` / `SW_HIDE` completely from the close-
 | Cold uncached track start | **~4,539 ms** (`yt-dlp.exe` + 14-req probe) | **154–180 ms** (`95–98 ms` `VISIONOS` `/player` + `55–84 ms` 1-chunk HTTP/decode; **~25–29× faster**) |
 | Prefetched "Next" track start | **~3,644 ms** (missed cache until `<= 25s` left) | **45–70 ms** (`0 ms` cache hit + `45–69 ms` 1-chunk HTTP + `0 ms` probe; **~52–81× faster**) |
 | Cached track container probe | **134–420 ms** (`6–14` HTTP Range requests) | **0 ms** (`1` HTTP Range request) |
-| Automated test coverage | 16 unit tests | **30 unit tests + 3 live Win32 E2E tests (including CPU spin guard)** |
+| Automated test coverage | 16 unit tests | **32 unit tests + 3 live Win32 E2E tests (including CPU spin guard)** |

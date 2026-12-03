@@ -386,8 +386,6 @@ impl Backend {
                         let tx = event_tx.clone();
                         let ctx = ctx.clone();
                         let vis = router_ui_visible.clone();
-                        let _ = tx.send(BackendEvent::YtDlpStatus(YtDlpStatus::Updating));
-                        repaint_if_visible(&ctx, &vis);
                         tokio::spawn(async move {
                             match yt.update_ytdlp().await {
                                 Ok(status) => {

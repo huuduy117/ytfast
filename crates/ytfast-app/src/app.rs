@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Key, Margin, Modifiers,
@@ -18,6 +18,14 @@ use crate::platform::{
 use crate::ui::theme::{self, Icon, IconBtnStyle};
 use crate::ui::{self, ActiveView, UiAction};
 
+const TOP_SEARCH_INPUT_ID: &str = "top_search_input";
+
+struct StatusNotice {
+    message: String,
+    is_success: bool,
+    expires_at: Option<Instant>,
+}
+
 pub struct YtFastApp {
     backend: Backend,
     platform: PlatformHost,
@@ -34,8 +42,9 @@ pub struct YtFastApp {
     imported_playlist: Option<(String, String)>,
     active_local_playlist_tracks: Vec<Track>,
     loading_search: bool,
-    status_notice: Option<String>,
+    status_notice: Option<StatusNotice>,
     ytdlp_status: YtDlpStatus,
+    ytdlp_up_to_date: bool,
     generation: u64,
     expired_retry_video_id: Option<String>,
     autoplay_seeded_for: Option<String>,
@@ -98,6 +107,7 @@ impl YtFastApp {
             loading_search: false,
             status_notice: None,
             ytdlp_status: YtDlpStatus::Checking,
+            ytdlp_up_to_date: false,
             generation: 0,
             expired_retry_video_id: None,
             autoplay_seeded_for: None,
@@ -126,6 +136,22 @@ impl YtFastApp {
     fn persist_settings(&self) {
         self.backend
             .send(BackendCommand::SaveSettings(self.settings.clone()));
+    }
+
+    fn set_info_notice(&mut self, msg: impl Into<String>) {
+        self.status_notice = Some(StatusNotice {
+            message: msg.into(),
+            is_success: true,
+            expires_at: Some(Instant::now() + Duration::from_secs(5)),
+        });
+    }
+
+    fn set_error_notice(&mut self, msg: impl Into<String>) {
+        self.status_notice = Some(StatusNotice {
+            message: msg.into(),
+            is_success: false,
+            expires_at: None,
+        });
     }
 
     fn drain_platform_events(&mut self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
@@ -242,11 +268,11 @@ impl YtFastApp {
                     }
                 }
                 BackendEvent::YtDlpStatus(status) => {
-                    if matches!(status, YtDlpStatus::Installed { managed: true, .. })
-                        && matches!(self.ytdlp_status, YtDlpStatus::Updating)
+                    if matches!(self.ytdlp_status, YtDlpStatus::Updating)
+                        && matches!(status, YtDlpStatus::Installed { .. })
                     {
-                        self.status_notice =
-                            Some("yt-dlp downloaded and SHA-256 verified.".to_owned());
+                        self.ytdlp_up_to_date = true;
+                        self.status_notice = None;
                     }
                     self.ytdlp_status = status;
                 }
@@ -286,12 +312,10 @@ impl YtFastApp {
                                 && position_secs < 1.0
                             {
                                 self.snapshot.phase = PlaybackPhase::Stopped;
-                                self.status_notice =
-                                    Some("Stream returned 403 after refresh.".to_owned());
+                                self.set_error_notice("Stream returned 403 after refresh.");
                             } else {
                                 self.expired_retry_video_id = Some(video_id);
-                                self.status_notice =
-                                    Some("Stream URL expired, refreshing...".to_owned());
+                                self.set_error_notice("Stream URL expired, refreshing...");
                                 self.start_playback(curr, Some(position_secs), true);
                             }
                         }
@@ -301,13 +325,13 @@ impl YtFastApp {
                         message,
                     } => {
                         if generation == self.generation {
-                            self.status_notice = Some(message);
+                            self.set_error_notice(message);
                         }
                     }
                 },
                 BackendEvent::Error(msg) => {
                     self.loading_search = false;
-                    self.status_notice = Some(msg);
+                    self.set_error_notice(msg);
                 }
             }
         }
@@ -363,6 +387,19 @@ impl YtFastApp {
                 UiAction::SelectView(view) => {
                     if let ActiveView::LocalPlaylist(id) = view {
                         self.backend.send(BackendCommand::LoadLocalPlaylist(id));
+                    } else if view == ActiveView::Search {
+                        let search_id = egui::Id::new(TOP_SEARCH_INPUT_ID);
+                        ctx.memory_mut(|mem| mem.request_focus(search_id));
+                        if let Some(mut state) = egui::TextEdit::load_state(ctx, search_id) {
+                            let len = self.search_input.chars().count();
+                            let range = egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(0),
+                                egui::text::CCursor::new(len),
+                            );
+                            state.cursor.set_char_range(Some(range));
+                            state.store(ctx, search_id);
+                        }
+                        ctx.request_repaint();
                     }
                     self.active_view = view;
                 }
@@ -442,7 +479,7 @@ impl YtFastApp {
                             source_url: Some(source_url),
                             tracks: self.search_tracks.clone(),
                         });
-                        self.status_notice = Some("Saved playlist to local library.".to_owned());
+                        self.set_info_notice("Saved playlist to local library.");
                     }
                 }
                 UiAction::DeletePlaylist(id) => {
@@ -642,6 +679,7 @@ impl YtFastApp {
                 UiAction::UpdateYtDlp => {
                     if !matches!(self.ytdlp_status, YtDlpStatus::Updating) {
                         self.status_notice = None;
+                        self.ytdlp_status = YtDlpStatus::Updating;
                         self.backend.send(BackendCommand::UpdateYtDlp);
                     }
                 }
@@ -817,6 +855,7 @@ impl YtFastApp {
                     let resp = ui.add_sized(
                         [input_w, theme::TOPBAR_ICON_SIZE],
                         egui::TextEdit::singleline(&mut self.search_input)
+                            .id(egui::Id::new(TOP_SEARCH_INPUT_ID))
                             .hint_text("Search YouTube or paste a link")
                             .vertical_align(Align::Center)
                             .margin(Margin::symmetric(10, 5)),
@@ -892,17 +931,48 @@ impl YtFastApp {
                         }
                     });
                 }
-                if let Some(err) = &self.status_notice {
-                    ui.add_space(theme::SPACE_XS);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(theme::SPACE_SM, theme::SPACE_XS);
-                        theme::status_dot(ui, theme::WARNING, 6.0);
-                        ui.label(
-                            RichText::new(err)
-                                .size(theme::TYPE_SMALL)
-                                .color(theme::TEXT_SECONDARY),
-                        );
-                    });
+                let mut dismiss_notice = false;
+                if let Some(notice) = &self.status_notice {
+                    if let Some(exp) = notice.expires_at {
+                        let now = Instant::now();
+                        if exp <= now {
+                            dismiss_notice = true;
+                        } else {
+                            ctx.request_repaint_after(exp - now);
+                        }
+                    }
+                    if !dismiss_notice {
+                        ui.add_space(theme::SPACE_XS);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing =
+                                Vec2::new(theme::SPACE_SM, theme::SPACE_XS);
+                            let dot_color = if notice.is_success {
+                                theme::SUCCESS
+                            } else {
+                                theme::WARNING
+                            };
+                            theme::status_dot(ui, dot_color, 6.0);
+                            ui.label(
+                                RichText::new(&notice.message)
+                                    .size(theme::TYPE_SMALL)
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                            if theme::icon_button(
+                                ui,
+                                Icon::Close,
+                                20.0,
+                                IconBtnStyle::Ghost,
+                                "Dismiss",
+                            )
+                            .clicked()
+                            {
+                                dismiss_notice = true;
+                            }
+                        });
+                    }
+                }
+                if dismiss_notice {
+                    self.status_notice = None;
                 }
             });
 
@@ -1255,6 +1325,7 @@ impl YtFastApp {
                         &mut self.new_playlist_name,
                         self.settings.close_to_tray,
                         &self.ytdlp_status,
+                        self.ytdlp_up_to_date,
                         actions,
                     );
                 });

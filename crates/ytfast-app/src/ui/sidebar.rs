@@ -16,6 +16,7 @@ pub fn draw(
     new_playlist_name: &mut String,
     close_to_tray: bool,
     ytdlp_status: &YtDlpStatus,
+    ytdlp_up_to_date: bool,
     actions: &mut Vec<UiAction>,
 ) {
     // Dock utility footer naturally at the bottom without hardcoded height math.
@@ -26,7 +27,7 @@ pub fn draw(
         }))
         .show_separator_line(true)
         .show_inside(ui, |ui| {
-            draw_footer(ui, close_to_tray, ytdlp_status, actions);
+            draw_footer(ui, close_to_tray, ytdlp_status, ytdlp_up_to_date, actions);
         });
 
     // Main navigation & scrollable playlists take all remaining vertical space.
@@ -267,6 +268,7 @@ fn draw_footer(
     ui: &mut Ui,
     close_to_tray: bool,
     ytdlp_status: &YtDlpStatus,
+    ytdlp_up_to_date: bool,
     actions: &mut Vec<UiAction>,
 ) {
     ui.spacing_mut().item_spacing.y = theme::SPACE_SM;
@@ -319,9 +321,17 @@ fn draw_footer(
             YtDlpStatus::Installed { version, managed } => {
                 let tag = if *managed { "managed" } else { "PATH" };
                 theme::status_dot(ui, theme::SUCCESS, 6.0);
-                let label_w =
+                let label_w = if ytdlp_up_to_date {
+                    ui.available_width().max(40.0)
+                } else {
                     (ui.available_width() - theme::SIDEBAR_FOOTER_BTN_WIDTH - theme::SPACE_SM)
-                        .max(40.0);
+                        .max(40.0)
+                };
+                let tooltip = if ytdlp_up_to_date {
+                    format!("yt-dlp {version} ({tag} · up to date)")
+                } else {
+                    format!("yt-dlp {version} ({tag})")
+                };
                 ui.add_sized(
                     [label_w, 18.0],
                     egui::Label::new(
@@ -331,15 +341,17 @@ fn draw_footer(
                     )
                     .truncate(),
                 )
-                .on_hover_text(format!("yt-dlp {version} ({tag})"));
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if theme::ghost_button(ui, "Update", false)
-                        .on_hover_text("Download latest official yt-dlp (SHA-256 verified)")
-                        .clicked()
-                    {
-                        actions.push(UiAction::UpdateYtDlp);
-                    }
-                });
+                .on_hover_text(tooltip);
+                if !ytdlp_up_to_date {
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if theme::ghost_button(ui, "Update", false)
+                            .on_hover_text("Download latest official yt-dlp (SHA-256 verified)")
+                            .clicked()
+                        {
+                            actions.push(UiAction::UpdateYtDlp);
+                        }
+                    });
+                }
             }
         }
     });

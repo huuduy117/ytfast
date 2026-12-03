@@ -3,6 +3,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::Client;
@@ -66,13 +67,25 @@ impl YtDlp {
 
     pub async fn check_status(&self) -> YtDlpStatus {
         let bin = self.current_binary();
-        match query_version(&bin).await {
-            Some(version) => YtDlpStatus::Installed {
+        if let Some(version) = query_version(&bin).await {
+            return YtDlpStatus::Installed {
                 version,
                 managed: self.is_using_managed(),
-            },
-            None => YtDlpStatus::Missing,
+            };
         }
+        let fallback = PathBuf::from(default_bin_name());
+        if bin != fallback
+            && let Some(version) = query_version(&fallback).await
+        {
+            if let Ok(mut guard) = self.binary.write() {
+                *guard = fallback;
+            }
+            return YtDlpStatus::Installed {
+                version,
+                managed: false,
+            };
+        }
+        YtDlpStatus::Missing
     }
 
     /// Downloads the official `yt-dlp` release binary from GitHub, verifies its SHA-256
@@ -98,9 +111,28 @@ impl YtDlp {
         let expected_hash = parse_sha256sums(&sums_text, asset)
             .ok_or_else(|| anyhow!("No SHA-256 checksum found for {asset} in SHA2-256SUMS"))?;
 
+        let check_target = target.clone();
+        let check_hash = expected_hash.clone();
+        let already_current = tokio::task::spawn_blocking(move || {
+            file_matches_sha256(&check_target, &check_hash)
+        })
+        .await
+        .unwrap_or(false);
+
+        if already_current && let Some(version) = query_version(&target).await {
+            if let Ok(mut guard) = self.binary.write() {
+                *guard = target;
+            }
+            return Ok(YtDlpStatus::Installed {
+                version,
+                managed: true,
+            });
+        }
+
         let bin_url = format!("{YTDLP_RELEASES_BASE}/{asset}");
         let bytes = http
             .get(&bin_url)
+            .timeout(Duration::from_secs(300))
             .send()
             .await
             .with_context(|| format!("Failed to download {asset}"))?
@@ -116,7 +148,7 @@ impl YtDlp {
             .await
             .context("yt-dlp write task panicked")??;
 
-        let version = query_version(&target)
+        let version = query_version_with_retry(&target)
             .await
             .ok_or_else(|| anyhow!("Downloaded yt-dlp binary did not respond to --version"))?;
 
@@ -310,30 +342,73 @@ async fn query_version(binary: &Path) -> Option<String> {
     (!version.is_empty()).then_some(version)
 }
 
+async fn query_version_with_retry(binary: &Path) -> Option<String> {
+    for attempt in 0..5 {
+        if let Some(version) = query_version(binary).await {
+            return Some(version);
+        }
+        if attempt < 4 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+    None
+}
+
+pub(crate) fn file_matches_sha256(path: &Path, expected_hex: &str) -> bool {
+    path.is_file()
+        && fs::read(path)
+            .ok()
+            .is_some_and(|bytes| verify_sha256(&bytes, expected_hex).is_ok())
+}
+
 fn write_verified_binary(target: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
     let tmp = target.with_extension("tmp");
-    {
+    let write_res = (|| -> Result<()> {
         let mut file = File::create(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+        if let Err(e) = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
     }
-    fs::rename(&tmp, target)?;
+    for attempt in 0..5 {
+        match fs::rename(&tmp, target) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if (e.kind() == std::io::ErrorKind::PermissionDenied
+                    || e.raw_os_error() == Some(32))
+                    && attempt < 4 =>
+            {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e.into());
+            }
+        }
+    }
     Ok(())
 }
 
 pub(crate) fn parse_sha256sums(sums: &str, asset_name: &str) -> Option<String> {
     for line in sums.lines() {
         let mut parts = line.split_whitespace();
-        let hash = parts.next()?;
-        let name = parts.next()?;
+        let (Some(hash), Some(name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
         let normalized = name.trim_start_matches('*').trim_start_matches("./");
         if normalized == asset_name
             && hash.len() == 64
@@ -410,7 +485,7 @@ mod tests {
 
     #[test]
     fn parses_sha256sums_and_rejects_tampered_bytes() {
-        let sums = "\
+        let sums = "\n# yt-dlp release checksums\n\
 b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9  yt-dlp.exe\n\
 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  yt-dlp\n";
 
@@ -422,5 +497,32 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  yt-dlp\n";
         assert!(verify_sha256(b"hello world", &expected).is_ok());
         assert!(verify_sha256(b"tampered!", &expected).is_err());
         assert!(parse_sha256sums(sums, "nonexistent.bin").is_none());
+    }
+
+    #[test]
+    fn file_matches_sha256_detects_matching_and_stale_files() {
+        let path = std::env::temp_dir().join(format!("ytfast-sha-test-{}.bin", std::process::id()));
+        fs::write(&path, b"hello world").unwrap();
+        assert!(file_matches_sha256(
+            &path,
+            "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+        ));
+        assert!(!file_matches_sha256(
+            &path,
+            "0000000000000000000000000000000000000000000000000000000000000000"
+        ));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn write_verified_binary_overwrites_target_without_leaving_tmp() {
+        let target =
+            std::env::temp_dir().join(format!("ytfast-write-test-{}.exe", std::process::id()));
+        let tmp = target.with_extension("tmp");
+        write_verified_binary(&target, b"old-bin").unwrap();
+        write_verified_binary(&target, b"new-bin").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new-bin");
+        assert!(!tmp.exists());
+        let _ = fs::remove_file(&target);
     }
 }

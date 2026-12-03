@@ -212,4 +212,4 @@ Thay vì tiếp tục vá víu xung quanh `SW_HIDE`, loại bỏ hoàn toàn `Vi
 | Phát bài mới chưa cache (cold start) | **~4,539 ms** (`yt-dlp.exe` + 14-req probe) | **154–180 ms** (`95–98 ms` `VISIONOS` `/player` + `55–84 ms` 1-chunk HTTP/decode; **nhanh hơn ~25–29×**) |
 | Bấm Next sang bài đã prefetch | **~3,644 ms** (trượt cache trước `<= 25s` cuối) | **45–70 ms** (`0 ms` cache hit + `45–69 ms` 1-chunk HTTP + `0 ms` probe; **nhanh hơn ~52–81×**) |
 | Probe container bài đã cache | **134–420 ms** (`6–14` request HTTP Range) | **0 ms** (`1` request HTTP Range) |
-| Kiểm thử tự động | 16 unit tests | **30 unit tests + 3 live Win32 E2E tests (gồm CPU spin guard)** |
+| Kiểm thử tự động | 16 unit tests | **32 unit tests + 3 live Win32 E2E tests (gồm CPU spin guard)** |
